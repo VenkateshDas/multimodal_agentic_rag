@@ -134,8 +134,30 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # response is built, for both agent.run() and agent.arun(), so this
         # runs the same dedup + grounding-filter + URL-rehydration pipeline
         # on every live request, not just script-driven ones.
-        post_hooks=[_drop_ungrounded_images],
+        post_hooks=[_drop_ungrounded_images, _fallback_when_content_is_empty],
     )
+
+
+EMPTY_CONTENT_FALLBACK = (
+    "Something went wrong generating a visible answer for that question (the "
+    "run completed but produced no text -- often caused by a very large "
+    "retrieved chunk exhausting the reasoning budget). Please try rephrasing "
+    "your question more specifically, or ask again."
+)
+
+
+def _fallback_when_content_is_empty(run_output: RunOutput) -> None:
+    """Found live: a run can finish with `status == COMPLETED` and empty
+    `content` -- confirmed case was a huge table chunk plus multi-turn
+    conversation history exhausting gemini-3.6-flash's *mandatory* reasoning
+    against the shared max_tokens budget, leaving nothing for the visible
+    answer (see MAX_CHUNK_CONTENT_CHARS in tools.py for the source-side fix).
+    Nothing in AgentOS's live serving path surfaces this as an error, so the
+    Agent UI just sits on its loading state forever with no feedback. This is
+    the last line of defense regardless of what root cause produces empty
+    content in the future."""
+    if not (run_output.content or "").strip():
+        run_output.content = EMPTY_CONTENT_FALLBACK
 
 
 def _dedupe_images(run_output: RunOutput) -> None:

@@ -52,6 +52,25 @@ logger = logging.getLogger(__name__)
 # whatever the text search already found.
 MAX_FUSED_FIGURES = 2
 
+# Found live: a single large table chunk (a multi-page spec table, thousands
+# of characters) fed into a later conversation turn -- stacked on top of
+# num_history_runs context and gemini-3.6-flash's MANDATORY reasoning --
+# exhausted the whole shared max_tokens budget on reasoning alone, leaving
+# zero tokens for visible content. The run reports COMPLETED with empty
+# content, so nothing renders and the UI just sits on its loading state
+# forever with no error anywhere. Rule 6 in instructions.py already asks the
+# model not to reproduce a whole table in its ANSWER, but that does nothing
+# to stop an oversized chunk from entering context and eating the reasoning
+# budget in the first place -- capped at the source instead, per chunk.
+MAX_CHUNK_CONTENT_CHARS = 3000
+
+
+def _cap_content_length(content: str, limit: int = MAX_CHUNK_CONTENT_CHARS) -> str:
+    if len(content) <= limit:
+        return content
+    omitted = len(content) - limit
+    return f"{content[:limit]}\n... [{omitted} more characters omitted -- ask a narrower question to see the rest]"
+
 
 @dataclass
 class FigureRecord:
@@ -92,7 +111,7 @@ def create_search_manual_tool(knowledge: Knowledge):
             query: The query to search for.
         """
         docs = knowledge.search(query=query)
-        text_content = json.dumps([{"content": d.content, "meta_data": d.meta_data} for d in docs])
+        text_content = json.dumps([{"content": _cap_content_length(d.content), "meta_data": d.meta_data} for d in docs])
 
         images = []
         seen_figure_ids: set[str] = set()

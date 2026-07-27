@@ -22,7 +22,7 @@ from src.agent.verification import (
 )
 from src.ingestion.object_store import presign_crop_url
 
-REASONING_MODEL_ID = "google/gemini-3.6-flash"
+REASONING_MODEL_ID = "google/gemini-3.5-flash-lite"
 
 RETRY_CORRECTION_PROMPT = (
     "Your previous answer's citation didn't match the retrieved text, or was missing a "
@@ -53,9 +53,10 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
             # "continue you stopped" / "Part 1 --" failure mode). Raised well above the
             # largest observed chunk + citation block + prose.
             max_tokens=8000,
-            # gemini-3.6-flash makes reasoning mandatory -- extra_body={"reasoning":
-            # {"enabled": False}} (which worked for GLM-5.2) gets a hard 400 "Reasoning
-            # is mandatory for this endpoint and cannot be disabled" (confirmed live).
+            # gemini-3.5-flash-lite makes reasoning mandatory, same as gemini-3.6-flash
+            # before it -- extra_body={"reasoning": {"enabled": False}} (which worked for
+            # GLM-5.2) gets a hard 400 "Reasoning is mandatory for this endpoint and
+            # cannot be disabled" (confirmed live against this model specifically).
             # exclude=False keeps the reasoning text in the response (as
             # response_message.reasoning, separate from `content`, so it doesn't
             # corrupt the citation-gate text) -- surfaced to the Agent UI's
@@ -74,30 +75,35 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # extra_data.reasoning_steps (agent-ui/.../Messages.tsx), which Agno
         # populates specifically from ReasoningTools' `think`/`analyze` tool
         # calls (agent/_response.py update_reasoning_content_from_tool_call)
-        # -- NOT from the raw provider `reasoning_content` string
-        # gemini-3.6-flash returns (reasoning.exclude on the model's
-        # extra_body has zero effect on the UI). ReasoningTools was tried
-        # here and REVERTED: gemini-3.6-flash is a Gemini 3-family model,
-        # and Gemini 3 + OpenRouter has an active, widely-reported upstream
-        # bug where the model's required "thought_signature" isn't
-        # preserved across multiple sequential tool-calling turns -- exactly
-        # what ReasoningTools' think/analyze/search sequence forces every
-        # turn. It degrades into emitting a garbled pseudo function-call as
+        # -- NOT from the raw provider `reasoning_content` string the model
+        # returns (reasoning.exclude on the model's extra_body has zero
+        # effect on the UI). ReasoningTools was tried here and REVERTED
+        # while gemini-3.6-flash was the active REASONING_MODEL_ID:
+        # gemini-3.6-flash is a Gemini 3-family model, and Gemini 3 +
+        # OpenRouter has an active, widely-reported upstream bug where the
+        # model's required "thought_signature" isn't preserved across
+        # multiple sequential tool-calling turns -- exactly what
+        # ReasoningTools' think/analyze/search sequence forces every turn.
+        # It degrades into emitting a garbled pseudo function-call as
         # literal text ("subcall:default_api:search_manual{...}") instead of
         # a real tool call, confirmed live and matching reports across
         # several unrelated projects (Roo-Code #10307, lobehub #10986,
-        # Cherry Studio #11418, continuedev #8980) as of 2026-07-26. Do not
-        # re-add ReasoningTools (or anything else that forces multi-turn
-        # tool calling) to this agent until OpenRouter/Google fixes that
-        # upstream issue.
+        # Cherry Studio #11418, continuedev #8980) as of 2026-07-26.
+        # REASONING_MODEL_ID has since changed to gemini-3.5-flash-lite --
+        # this specific thought_signature bug has NOT been re-verified
+        # against it (it may or may not be Gemini-3-family / affected). Do
+        # not re-add ReasoningTools (or anything else that forces
+        # multi-turn tool calling) without checking this live first.
         tools=[create_search_manual_tool(knowledge)],
         # Found live: asked a two-part question about content outside the
         # ingested page range, the model reformulated and re-searched 7
         # times in one turn (rule 1's "always search, even if you think you
         # already did" has no built-in stopping condition) -- each call's
         # retrieved text + attached images stacked into one turn's context
-        # until gemini-3.6-flash's mandatory reasoning exhausted the whole
-        # max_tokens budget and produced an empty answer. Combined with the
+        # until the reasoning model's mandatory reasoning (see extra_body
+        # note above -- true of every reasoning model tried on this project
+        # so far) exhausted the whole max_tokens budget and produced an
+        # empty answer. Combined with the
         # run-scoped image dedup/budget in create_search_manual_tool (which
         # stops the SAME figure being re-sent every call), this caps the
         # other half of the failure: unbounded reformulation itself. Past
@@ -109,7 +115,8 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # "3 figures across 6 searches" note) without leaving room for
         # unbounded reformulation past it.
         tool_call_limit=6,
-        # gemini-3.6-flash has a real vision endpoint on OpenRouter (unlike
+        # gemini-3.5-flash-lite has a real vision endpoint on OpenRouter
+        # (confirmed live, same as gemini-3.6-flash before it -- unlike
         # GLM-5.2, which forced this to False -- see git history), so
         # tool-returned figure images can be sent back to the model itself
         # via Agno's default send_media_to_model=True, not just attached to

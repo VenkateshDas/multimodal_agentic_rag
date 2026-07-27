@@ -1,0 +1,37 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.pytest_cache/
+
+# Virtual environments
+.venv
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Large local data (PDFs, figure crops) -- not source
+data/raw_pdfs/
+data/crops/
+
+# Node / Next.js (agent-ui)
+node_modules/
+.next/
+*.tsbuildinfo
+npm-debug.log*
+
+# Docs -- internal design notes, not part of the public repo
+docs/
+
+# Editor / OS / tool noise
+.DS_Store
+.claude/
+.serena/
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,106 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: manual-agent-rag-postgres
+    environment:
+      POSTGRES_USER: manual_rag
+      POSTGRES_PASSWORD: manual_rag
+      POSTGRES_DB: manual_rag
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U manual_rag -d manual_rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  agentos:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: manual-agent-rag-agentos
+    env_file: .env
+    environment:
+      PG_URL: postgresql://manual_rag:manual_rag@postgres:5432/manual_rag
+      # AgentOS defaults to binding "localhost" (127.0.0.1), which is
+      # unreachable through Docker's port mapping -- must bind all
+      # interfaces inside the container for the host port mapping to work.
+      AGENT_OS_HOST: 0.0.0.0
+      # MINIO_ENDPOINT: container-network address, used for all read/write
+      # data operations. MINIO_PUBLIC_ENDPOINT: address the end user's
+      # browser can actually reach, used ONLY to sign presigned URLs (see
+      # src/ingestion/object_store.py -- a presigned URL signed with the
+      # container-network hostname would be unreachable from the browser,
+      # same class of bug as this file's own AGENT_OS_HOST note above).
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_PUBLIC_ENDPOINT: http://localhost:9000
+      MINIO_ACCESS_KEY: manual_rag
+      MINIO_SECRET_KEY: manual_rag_minio
+    ports:
+      - "7777:7777"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+
+  agent-ui:
+    build:
+      context: ./agent-ui
+      dockerfile: Dockerfile
+    container_name: manual-agent-rag-agent-ui
+    ports:
+      - "3000:3000"
+    depends_on:
+      - agentos
+
+  # One-off ingestion job -- not started by `docker compose up` (see `profiles`).
+  # Run explicitly, e.g.:
+  #   docker compose run --rm ingestion data/raw_pdfs/hp-printer-manual.pdf --page-start 1 --page-end 60
+  ingestion:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: manual-agent-rag-ingestion
+    env_file: .env
+    environment:
+      PG_URL: postgresql://manual_rag:manual_rag@postgres:5432/manual_rag
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_PUBLIC_ENDPOINT: http://localhost:9000
+      MINIO_ACCESS_KEY: manual_rag
+      MINIO_SECRET_KEY: manual_rag_minio
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    volumes:
+      - ./data:/app/data
+    entrypoint: ["python", "-m", "src.ingestion.load"]
+    profiles: ["ingestion"]
+
+  minio:
+    image: minio/minio:latest
+    container_name: manual-agent-rag-minio
+    environment:
+      MINIO_ROOT_USER: manual_rag
+      MINIO_ROOT_PASSWORD: manual_rag_minio   # change for anything beyond local dev
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console
+    volumes:
+      - miniodata:/data
+    command: server /data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  pgdata:
+  miniodata:

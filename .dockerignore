@@ -1,0 +1,8 @@
+.venv
+.git
+agent-ui
+data/raw_pdfs
+data/crops
+__pycache__
+*.pyc
+.pytest_cache

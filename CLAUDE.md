@@ -45,6 +45,24 @@ internal network by default.
   table `manual_chunks`, via `src/agent/knowledge.py`). Both are keyed by the
   same `chunk_id`. If you change one, check whether the other needs the same
   change.
+- `src/agent/collections.py` — registry mapping a `collection_id` to its
+  PgVector table, agent identity, and persona/citation wording
+  (`build_citation_system_prompt` in `instructions.py` is templated per
+  collection). Each collection gets its own PgVector table, not a shared
+  one filtered by `manual_id` — one book's retrieval can never surface
+  another's chunks. Adding a document family is one entry here plus one
+  `ingestion` run with `--collection <id>`; `src/main.py` builds one agent
+  per entry. Don't assume single-document, HP-manual-shaped behavior
+  anywhere in `src/ingestion/` or `src/agent/` — this project ingests more
+  than one document family (currently also a Tamil-medium school textbook)
+  through the same pipeline.
+- `src/agent/tools.py` — `create_search_manual_tool()`: the custom
+  `search_manual` tool, the only path that attaches figure images to an
+  answer. Falls back to the parallel `figure_embeddings` visual-similarity
+  index (`src/agent/fusion.py`) when the top text result doesn't already
+  carry a confident figure reference of its own. Per-run state (image
+  dedup, fusion budget) is keyed by Agno's injected `run_context.run_id` —
+  see the gotcha below before changing this.
 - `src/agent/app.py` — `build_agent()` + `ask_with_citation_gate()`: every
   answer must pass `verify_citation()` (does the "Verbatim source:" quote
   actually appear in this turn's own tool-call results?) or it retries once,
@@ -84,6 +102,26 @@ internal network by default.
 - **`next build` type-checks far more strictly than `next dev`** in
   `agent-ui` — a change that only ever ran in dev mode may fail the Docker
   build for a TypeScript reason `npm run dev` never surfaced.
+- **A tool function's local variables reset on every call, not every run.**
+  `search_manual` (`src/agent/tools.py`) used to build its figure-dedup set
+  fresh inside the function body — harmless-looking, but a model that
+  reformulates the same query several times in one turn (normal behavior,
+  see `_dedupe_images` in `app.py`) called it repeatedly, and the same
+  figure's image bytes got re-fetched and re-sent to the model on every
+  call. State that must persist across multiple tool calls within one turn
+  has to be keyed by Agno's injected `run_context: RunContext` parameter
+  (`run_context.run_id`) — a reserved parameter name Agno auto-injects and
+  excludes from the tool's exposed schema, same mechanism as `agent`/
+  `session_state`/`images`. Don't add a bare `set()`/`list()` inside a tool
+  function body expecting it to survive more than one call.
+- **A hardcoded similarity/distance threshold is not automatically a
+  "proper" fix.** Before gating `fusion.should_fuse_image_index` (or
+  anything similar) on a cosine-distance cutoff, measure real distances for
+  a known-relevant and a known-irrelevant query against the actual
+  `figure_embeddings` data first — at this corpus size, relevant (0.566)
+  and irrelevant (0.583–0.593) matches were not reliably separable, so the
+  fix that shipped bounds *volume* (`MAX_FUSED_FIGURES_PER_RUN`,
+  `tool_call_limit`) instead of trying to threshold relevance.
 
 ## Testing
 

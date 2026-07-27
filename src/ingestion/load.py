@@ -129,19 +129,38 @@ def _manual_already_ingested(conn: Connection, version_hash: str) -> bool:
         return cur.fetchone() is not None
 
 
-def _numbered_step_context_by_page(blocks: list[DocBlock]) -> dict[int, str]:
-    """Adjacent procedure step text per page, passed to the VLM prompt
-    (spec section 4: passing adjacent text measurably improves callout->step
-    binding accuracy)."""
+def _nearby_text_context_by_page(blocks: list[DocBlock]) -> dict[int, str]:
+    """Grounding text per page, passed to the VLM prompt (spec section 4:
+    passing adjacent text measurably improves callout->step binding
+    accuracy) -- generalized beyond procedure manuals.
+
+    Numbered `list_item` steps take priority when present (the repair-manual
+    shape this was originally built for). A page with no numbered steps --
+    the common case for a textbook or reference document -- still has real
+    grounding available in its own prose; falling back to "(no numbered
+    steps on this page)" instead of that prose is what silently starved the
+    figure-understanding prompt of context for every non-procedural figure,
+    since the model was never given anything about the page's actual
+    subject matter to ground its description in."""
     steps_by_page: dict[int, list[str]] = {}
+    paragraphs_by_page: dict[int, list[str]] = {}
     for block in blocks:
         if block.kind == "list_item":
             steps_by_page.setdefault(block.page_number, []).append(block.text)
+        elif block.kind == "paragraph":
+            paragraphs_by_page.setdefault(block.page_number, []).append(block.text)
 
-    return {
-        page: "\n".join(f"Step {i}: {text}" for i, text in enumerate(texts, start=1))
-        for page, texts in steps_by_page.items()
-    }
+    context_by_page: dict[int, str] = {}
+    for page in set(steps_by_page) | set(paragraphs_by_page):
+        if page in steps_by_page:
+            context_by_page[page] = "\n".join(
+                f"Step {i}: {text}" for i, text in enumerate(steps_by_page[page], start=1)
+            )
+        else:
+            # Capped -- this is grounding context for one figure-understanding
+            # prompt, not a request to reproduce the whole page.
+            context_by_page[page] = "\n".join(paragraphs_by_page[page][:3])
+    return context_by_page
 
 
 def _save_crop(manual_id: str, fig: FigureCrop) -> Path:
@@ -181,12 +200,12 @@ async def _run_figure_understanding(
 ) -> dict[str, tuple[FigureCrop, FigureUnderstanding]]:
     """Runs Qwen3.5-9B over every figure in the document, concurrency-limited.
     Returns figure_number -> (crop, understanding)."""
-    step_context_by_page = _numbered_step_context_by_page(blocks)
+    context_by_page = _nearby_text_context_by_page(blocks)
     jobs: list[tuple[FigureCrop, str]] = []
     for block in blocks:
         if block.kind != "figure":
             continue
-        context = step_context_by_page.get(block.page_number, "(no numbered steps on this page)")
+        context = context_by_page.get(block.page_number, "(no nearby text found on this page)")
         jobs.append((block.figure, context))
 
     if not jobs:

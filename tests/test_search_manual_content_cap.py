@@ -15,6 +15,8 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 
+from agno.run import RunContext
+
 from src.agent.tools import MAX_CHUNK_CONTENT_CHARS, _cap_content_length, create_search_manual_tool
 
 
@@ -48,12 +50,27 @@ class _FakeKnowledge:
         return self._docs
 
 
-def test_search_manual_caps_oversized_chunk_content_before_returning_it():
+def test_search_manual_caps_oversized_chunk_content_before_returning_it(monkeypatch):
     huge_table = "| col |\n" + ("| data |\n" * 2000)
     docs = [_FakeDoc(content=huge_table, meta_data={"manual_id": "m1"})]
 
+    # No figure_number on the top (only) doc -- correctly triggers the
+    # image-similarity fusion fallback (fusion.should_fuse_image_index).
+    # Stub it out to an empty result so this content-cap test stays
+    # deterministic and doesn't make a real OpenRouter call.
+    class _FakeConnCtx:
+        def __enter__(self):
+            return object()
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr("src.agent.tools.embed_query_text", lambda query: [0.0])
+    monkeypatch.setattr("src.agent.tools.get_connection", lambda: _FakeConnCtx())
+    monkeypatch.setattr("src.agent.tools.search_figure_embeddings", lambda conn, manual_id, emb: [])
+
     tool = create_search_manual_tool(_FakeKnowledge(docs))
-    result = tool(query="paper sizes")
+    result = tool(query="paper sizes", run_context=RunContext(run_id="test-run", session_id="test-session"))
 
     parsed = json.loads(result.content)
     assert len(parsed[0]["content"]) < len(huge_table)

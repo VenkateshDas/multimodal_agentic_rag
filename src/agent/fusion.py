@@ -20,10 +20,26 @@ LOW_CONFIDENCE_RERANK_SCORE = 0.3
 
 
 def should_fuse_image_index(text_docs: list[Document]) -> bool:
+    """Whether to run the parallel image-similarity lookup on top of text
+    search.
+
+    Originally gated purely on `reranking_score` -- but a high-scoring text
+    match says nothing about whether the BEST-matching figure was found; a
+    confidently-ranked prose chunk with no `figure_number` at all used to
+    block this fallback even when a real figure existed and text search
+    simply never surfaced it (found live: this is the common shape for a
+    textbook's conceptual figures, whose VLM description shares less
+    vocabulary with surrounding prose than a repair manual's numbered
+    steps do -- see docs on the figure-understanding prompt generalization).
+    The one case that legitimately doesn't need a second lookup is when the
+    top text result has ALREADY confidently resolved to a figure of its
+    own -- anything else is worth the one extra, cheap embedding call."""
     if not text_docs:
         return True
-    top_score = text_docs[0].reranking_score
-    return top_score is None or top_score < LOW_CONFIDENCE_RERANK_SCORE
+    top = text_docs[0]
+    if not (top.meta_data or {}).get("figure_number"):
+        return True
+    return top.reranking_score is None or top.reranking_score < LOW_CONFIDENCE_RERANK_SCORE
 
 
 def rrf_fuse(text_docs: list[Document], image_figure_ids: list[str], k: int = 60) -> list[str]:

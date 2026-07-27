@@ -1,9 +1,19 @@
 """Figure-understanding via Qwen3.5-9B on OpenRouter (spec section 4).
 
-This is the highest-leverage step in the pipeline: it turns a raw diagram
-crop into a structured callout->step binding, which is what lets the agent
-answer "what does callout 2 point to" instead of hallucinating a plausible
-guess. See docs/mvp_product_spec.md section 4 for the full design rationale.
+This is the highest-leverage step in the pipeline: it turns a raw figure
+crop into a structured, type-aware description -- a callout->step binding
+for a repair-manual-style diagram, or a real descriptive summary (labels
+transcribed, structure/process/trend described) for a conceptual diagram,
+chart, or photograph, the shapes a non-procedural document's figures
+actually take. Only `overall_description` + `labels_transcribed` (see
+`as_vlm_description_text`) get embedded/searched, so a prompt that only
+knows how to describe callout diagrams silently produces a low-quality,
+unfindable description for every other figure type -- this generalization
+was found live against a real Tamil-medium science textbook, where a
+prompt written for the HP printer manual made every figure describe
+correctly as "no callouts visible" but left `overall_description` thin,
+because the prompt never asked for anything else. See
+docs/mvp_product_spec.md section 4 for the original design rationale.
 """
 
 from __future__ import annotations
@@ -14,7 +24,7 @@ import io
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from openai import AsyncOpenAI
 from PIL import Image
@@ -31,35 +41,54 @@ FIGURE_MODEL_ID = "qwen/qwen3.5-9b"
 MAX_CONCURRENT_FIGURE_CALLS = 8
 
 PROMPT_TEMPLATE = """\
-You are analyzing one figure from a hardware service/repair manual. This figure
-illustrates part of a numbered repair procedure. Diagrams like this use numbered
-circular callout markers (①②③ or plain numbers in circles/boxes) with arrows
-pointing to specific parts, handles, screws, or directions of motion.
+You are analyzing one figure from a document page. This document could be a hardware
+service/repair manual, a school or reference textbook, or any other technical or
+educational source -- so figures in it can be any of several genuinely different kinds:
 
-FIGURE CAPTION (from the manual): "{figure_caption}"
-ADJACENT PROCEDURE STEPS (from the same page, for context):
+- A callout/procedure diagram: numbered circular markers (①②③ or plain numbers in
+  circles/boxes) with arrows pointing to specific parts, handles, screws, connectors, or
+  directions of motion, usually tied to a numbered procedure step.
+- A conceptual or labeled diagram: e.g. a biological/technical cross-section, a
+  process/cycle diagram, a map, or an illustration with text labels but no numbered
+  callout markers or arrows.
+- A chart or graph: axes, plotted data, a legend.
+- A plain photograph, or a decorative/iconographic image with no informational content
+  of its own.
+
+Look at the image and determine which of these it actually is before describing it --
+do not assume it is a callout/procedure diagram by default.
+
+FIGURE CAPTION (from the document): "{figure_caption}"
+NEARBY TEXT CONTEXT (from the same page, for grounding -- this may be numbered
+procedure steps, or it may be ordinary prose/paragraph text; use whichever kind is
+actually present, and treat neither as guaranteed to exist):
 {numbered_step_text}
 
 Analyze the image and respond in this exact JSON structure:
 
 {{
-  "diagram_type": "exploded_view | step_illustration | photograph | schematic | other",
+  "diagram_type": "exploded_view | step_illustration | conceptual_diagram | chart_or_graph | photograph | schematic | other",
   "callouts": [
     {{
       "callout_number": "<the number shown in the diagram, as a string>",
-      "points_to": "<specific part/handle/screw/connector/location the arrow or marker indicates>",
+      "points_to": "<specific part/handle/screw/connector/location/label the arrow or marker indicates>",
       "action_shown": "<what motion/action the arrow shows, e.g. 'rotate toward center', 'pull upward', 'slide out'; null if the callout is a static label, not an action>",
-      "matches_step": "<the step number from ADJACENT PROCEDURE STEPS this callout corresponds to, or null if no clear match>"
+      "matches_step": "<the step number from NEARBY TEXT CONTEXT this callout corresponds to, or null if no numbered step is present in NEARBY TEXT CONTEXT or no clear match>"
     }}
   ],
-  "overall_description": "<2-3 sentence plain-language description of what the whole figure shows, sufficient for someone who cannot see the image to understand the physical setup>",
+  "labels_transcribed": ["<any text labels, legend entries, axis titles, or in-figure captions visibly printed inside the image itself, transcribed verbatim -- empty list if none>"],
+  "overall_description": "<3-5 sentence plain-language description, sufficient for someone who cannot see the image to understand it. Tailor this to the actual diagram_type: for a callout/procedure diagram, describe the physical setup and what each callout does; for a conceptual/labeled diagram, describe the structure, process, or relationship it depicts, using concrete nouns and the same vocabulary the surrounding text would use; for a chart/graph, describe what is plotted, the axes, and the overall trend or pattern shown -- not just 'a chart'; for a photograph, describe the scene and what it is illustrating in context. This text is the ONLY thing about this figure that gets indexed for search, so a vague description makes the figure unfindable later -- always do real descriptive work, regardless of type.>",
   "warnings_depicted": "<any hazard visually depicted, e.g. heat symbol, ESD symbol, sharp edge icon; null if none>"
 }}
 
 Rules:
-- Only report callouts you can actually see in the image. Do not invent callout numbers.
+- Only report callouts you can actually see, with visible numbered markers and arrows.
+  An empty callouts list is correct and expected for a conceptual diagram, chart, or
+  photograph that has no numbered markers -- never invent callouts to fill the field.
 - If a callout's target is ambiguous, say so in "points_to" rather than guessing confidently.
-- "matches_step" must reference a step number that literally appears in ADJACENT PROCEDURE STEPS -- never invent a step number.
+- "matches_step" must reference a step number that literally appears in NEARBY TEXT
+  CONTEXT -- never invent a step number, and leave it null whenever NEARBY TEXT CONTEXT
+  contains no numbered steps at all (e.g. it is ordinary prose, or absent).
 - Respond with only the JSON object, no other text.
 """
 
@@ -70,6 +99,7 @@ class FigureUnderstanding:
     callouts: list[dict]
     overall_description: str
     warnings_depicted: str | None
+    labels_transcribed: list[str] = field(default_factory=list)
 
     @property
     def callout_step_map(self) -> dict[str, str | None]:
@@ -87,12 +117,20 @@ class FigureUnderstanding:
 
     def as_vlm_description_text(self) -> str:
         """Human-readable rendering -- this is what gets embedded/searched,
-        per spec section 4 (raw JSON is kept but not embedded directly)."""
+        per spec section 4 (raw JSON is kept but not embedded directly).
+
+        `labels_transcribed` matters just as much as `callouts` here for a
+        non-procedural figure (a labeled diagram, a chart's axis titles) --
+        without it, a figure with real in-image text but zero callout
+        markers would render down to just `overall_description`, the
+        weakest-recall case this generalization was written to fix."""
         lines = [self.overall_description]
         for c in self.callouts:
             action = f", action: {c['action_shown']}" if c.get("action_shown") else ""
             step = f" (matches step {c['matches_step']})" if c.get("matches_step") else ""
             lines.append(f"Callout {c['callout_number']}: points to {c['points_to']}{action}{step}.")
+        if self.labels_transcribed:
+            lines.append(f"Labels shown in figure: {', '.join(self.labels_transcribed)}.")
         if self.warnings_depicted:
             lines.append(f"Warning depicted in figure: {self.warnings_depicted}.")
         return " ".join(lines)
@@ -124,6 +162,7 @@ def _parse_response(raw_text: str) -> FigureUnderstanding:
         callouts=data.get("callouts", []),
         overall_description=data.get("overall_description", ""),
         warnings_depicted=data.get("warnings_depicted"),
+        labels_transcribed=data.get("labels_transcribed", []),
     )
 
 

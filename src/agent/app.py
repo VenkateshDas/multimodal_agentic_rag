@@ -91,6 +91,24 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # tool calling) to this agent until OpenRouter/Google fixes that
         # upstream issue.
         tools=[create_search_manual_tool(knowledge)],
+        # Found live: asked a two-part question about content outside the
+        # ingested page range, the model reformulated and re-searched 7
+        # times in one turn (rule 1's "always search, even if you think you
+        # already did" has no built-in stopping condition) -- each call's
+        # retrieved text + attached images stacked into one turn's context
+        # until gemini-3.6-flash's mandatory reasoning exhausted the whole
+        # max_tokens budget and produced an empty answer. Combined with the
+        # run-scoped image dedup/budget in create_search_manual_tool (which
+        # stops the SAME figure being re-sent every call), this caps the
+        # other half of the failure: unbounded reformulation itself. Past
+        # this many calls Agno tells the model "tool call limit reached,
+        # don't try again" (agno.models.base.create_tool_call_limit_error_result)
+        # instead of erroring, so it still answers with whatever it already
+        # retrieved. 6 covers the largest legitimate documented case (one
+        # search per step of a multi-figure procedure, see _dedupe_images'
+        # "3 figures across 6 searches" note) without leaving room for
+        # unbounded reformulation past it.
+        tool_call_limit=6,
         # gemini-3.6-flash has a real vision endpoint on OpenRouter (unlike
         # GLM-5.2, which forced this to False -- see git history), so
         # tool-returned figure images can be sent back to the model itself

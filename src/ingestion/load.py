@@ -29,7 +29,7 @@ from psycopg import Connection
 from psycopg.types.json import Json
 
 from src.agent.collections import DEFAULT_COLLECTION_ID, get_collection
-from src.agent.knowledge import get_vector_db
+from src.agent.knowledge import get_vector_db, optimize_indexes
 from src.db import get_connection, init_schema
 from src.ingestion.chunking import Section, SectionBuilder, build_section_paths
 from src.ingestion.figure_prompt import FigureUnderstanding, understand_figures_batch
@@ -145,6 +145,7 @@ INGESTION_STEPS = (
     "Writing sections, figures and tables",
     "Embedding chunk text",
     "Updating the search index",
+    "Building search indexes",
 )
 
 
@@ -377,7 +378,8 @@ def run_ingestion(
     section_paths = build_section_paths(sections)
     logger.info("Built %d sections.", len(sections))
 
-    vector_db = get_vector_db(table_name=get_collection(config.collection_id).table_name)
+    collection = get_collection(config.collection_id)
+    vector_db = get_vector_db(table_name=collection.table_name, content_language=collection.content_language)
     vector_db.create()
 
     # Last checkpoint. Everything below happens inside one transaction that is
@@ -607,6 +609,24 @@ def run_ingestion(
     if agno_documents:
         vector_db.upsert(content_hash=version_hash, documents=agno_documents)
         logger.info("Pushed %d chunks into Agno's PgVector search index.", len(agno_documents))
+
+    # After the upsert, not before: building HNSW first would make the bulk
+    # insert pay index maintenance per row. Idempotent (CREATE INDEX IF NOT
+    # EXISTS), so every later incremental document is a cheap no-op -- only the
+    # first run on a large table takes real time.
+    report(9)
+    try:
+        optimize_indexes(collection.table_name, collection.content_language)
+    except Exception:
+        # The documents are committed by this point. An index that could not be
+        # built means slow retrieval, not lost data, and is not worth failing a
+        # 12-minute ingestion over.
+        logger.warning(
+            "Could not build the search indexes for %s -- the documents are indexed and searchable, "
+            "but every search will run a sequential scan until this succeeds.",
+            collection.table_name,
+            exc_info=True,
+        )
 
     logger.info("Ingestion complete for manual_id=%s", config.manual_id)
 

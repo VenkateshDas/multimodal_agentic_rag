@@ -13,9 +13,11 @@ thread was not good enough. A large backfill still belongs in
 from __future__ import annotations
 
 import logging
+import os
 import re
 import subprocess
 import sys
+import threading
 import uuid
 from pathlib import Path
 from typing import Optional
@@ -39,6 +41,21 @@ UNSAFE_FILENAME_CHARS = re.compile(r"[^A-Za-z0-9._-]")
 # the cancel path falls back to marking the row directly.
 _workers: dict[str, subprocess.Popen] = {}
 
+# Ingestion is the throughput bottleneck at the scale this is heading for --
+# measured at 12 minutes per 100 pages, which extrapolates to over a week of
+# continuous single-worker time for 200 documents. Each document's own pipeline
+# is already internally concurrent (understand_figures_batch), so the remaining
+# win comes from running different documents at once.
+#
+# It needs a ceiling rather than free rein: a worker is a Docling parse plus
+# RapidOCR on CPU, so uploading a dozen documents at once used to start a dozen
+# of them and leave every one of them slower than if they had been queued.
+# Half the cores, never more than four, overridable for a bigger machine.
+MAX_CONCURRENT_WORKERS = int(
+    os.environ.get("MAX_CONCURRENT_INGESTION_WORKERS") or min(4, max(1, (os.cpu_count() or 2) // 2))
+)
+_worker_slots = threading.BoundedSemaphore(MAX_CONCURRENT_WORKERS)
+
 
 def _safe_filename(name: str) -> str:
     return UNSAFE_FILENAME_CHARS.sub("_", Path(name).name) or "upload.pdf"
@@ -47,8 +64,32 @@ def _safe_filename(name: str) -> str:
 def _spawn_worker(job_id: str) -> None:
     """One job, one process. Inherits the API's environment (OpenRouter key,
     PG_URL, MinIO credentials) and working directory, so the worker resolves
-    `data/...` paths exactly as the CLI does."""
-    _workers[job_id] = subprocess.Popen([sys.executable, "-m", "src.ingestion.job_runner", job_id])
+    `data/...` paths exactly as the CLI does.
+
+    The waiting happens on a thread, not in the request: a job over the
+    concurrency ceiling has to leave the endpoint immediately with its `queued`
+    status, not hold the connection open until a slot frees. The thread does
+    nothing but block on a semaphore and on `Popen.wait()`, so it never
+    competes with the event loop for the GIL -- which is the whole reason the
+    pipeline itself is a process and not a thread.
+    """
+
+    def _run_when_a_slot_frees() -> None:
+        with _worker_slots:
+            # Cancelling a job that never started leaves no process to signal,
+            # so the cancel endpoint marks the row directly. Re-reading it here
+            # is what stops the queue from launching it anyway, minutes later.
+            if (jobs.load(job_id) or {}).get("status") != "queued":
+                logger.info("Ingestion job %s was cancelled before a worker slot freed.", job_id)
+                return
+            worker = subprocess.Popen([sys.executable, "-m", "src.ingestion.job_runner", job_id])
+            _workers[job_id] = worker
+            try:
+                worker.wait()
+            finally:
+                _workers.pop(job_id, None)
+
+    threading.Thread(target=_run_when_a_slot_frees, name=f"ingestion-{job_id}", daemon=True).start()
 
 
 @router.post("/collections/{collection_id}/documents", status_code=202)
@@ -156,12 +197,19 @@ def cancel_ingestion_job(collection_id: str, job_id: str) -> dict:
         worker.terminate()
         return {"job_id": job_id, "status": "cancelling"}
 
-    # No live worker: either this API process restarted since the job started
-    # (the worker died with it) or the worker exited without recording an
-    # outcome. Either way the row is stale, not running -- and leaving it
-    # `running` forever is what made a dead job look like a hung one.
+    # No live worker. Either the job is still waiting for a slot and no process
+    # exists yet -- `_spawn_worker` re-reads this status and will not start it
+    # -- or this API process restarted since the job began (the worker died
+    # with it) and the row is stale rather than running. Leaving it `running`
+    # forever is what made a dead job look like a hung one.
     _workers.pop(job_id, None)
-    jobs.set_status(job_id, "cancelled", "The worker process is no longer running.")
+    jobs.set_status(
+        job_id,
+        "cancelled",
+        "Cancelled before a worker slot was free."
+        if job["status"] == "queued"
+        else "The worker process is no longer running.",
+    )
     return {"job_id": job_id, "status": "cancelled"}
 
 

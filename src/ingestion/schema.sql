@@ -88,12 +88,20 @@ CREATE TABLE IF NOT EXISTS figure_embeddings (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- No HNSW index here: pgvector's HNSW caps at 2000 dimensions, and
--- gemini-embedding-2 is 3072-dim. At this corpus size (dozens of figures
--- per manual) a sequential scan in src/agent/fusion.py's cosine-distance
--- query is fast enough -- revisit only if the figure count grows into the
--- thousands.
 CREATE INDEX IF NOT EXISTS figure_embeddings_manual_id_idx ON figure_embeddings (manual_id);
+
+-- The 2000-dimension HNSW cap applies to `vector`, not to `halfvec`, which
+-- pgvector supports to 4000 dimensions -- so gemini-embedding-2's 3072 dims
+-- are indexable after all, by indexing the cast rather than the column.
+-- src/agent/fusion.py's query must cast the same way or the planner cannot
+-- use this index. Half precision is also worth it on its own: the same
+-- 144-row scan measured 79 ms in full vector(3072) precision and 1.4 ms cast
+-- to halfvec. The planner will still (correctly) pick a sequential scan
+-- while the table is small; this exists for the 200-document target, where
+-- the measured 2.4 figures/page projects to figure counts in the hundreds of
+-- thousands.
+CREATE INDEX IF NOT EXISTS figure_embeddings_hnsw_idx
+    ON figure_embeddings USING hnsw ((embedding::halfvec(3072)) halfvec_cosine_ops);
 
 CREATE TABLE IF NOT EXISTS tables (
     table_id            TEXT PRIMARY KEY,

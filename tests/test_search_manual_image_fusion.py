@@ -264,3 +264,21 @@ def test_fusion_lookup_is_skipped_once_run_budget_is_exhausted(monkeypatch):
     monkeypatch.setattr("src.agent.tools.embed_query_text", fail_if_called)
 
     tool(query="attempt 2", run_context=run_context)
+
+
+def test_figure_similarity_query_matches_the_expression_the_hnsw_index_is_built_on():
+    """`figure_embeddings.embedding` is 3072-dim, past the 2000-dimension cap
+    on `vector` -- so the index is built on the `halfvec` cast instead. An
+    expression index is only usable by a query whose expression matches it
+    exactly, so dropping the cast from either side silently reverts figure
+    fusion to a sequential scan without changing a single result."""
+    import inspect
+    from pathlib import Path
+
+    from src.agent import fusion
+
+    query = inspect.getsource(fusion.search_figure_embeddings)
+    schema = Path("src/ingestion/schema.sql").read_text()
+
+    assert "embedding::halfvec(3072) <=> %s::halfvec(3072)" in query
+    assert "(embedding::halfvec(3072)) halfvec_cosine_ops" in schema

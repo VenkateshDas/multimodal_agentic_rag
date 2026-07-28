@@ -66,13 +66,21 @@ def rrf_fuse(text_docs: list[Document], image_figure_ids: list[str], k: int = 60
 def search_figure_embeddings(conn: Connection, manual_id: str, query_embedding: list[float], limit: int = 10) -> list[str]:
     """Nearest figures to `query_embedding` (gemini-embedding-2 text-mode embedding of
     the user's question, see embed_query_text) by cosine distance. Returns
-    figure_ids (e.g. "{manual_id}:fig-1-12"), the shape rrf_fuse() expects."""
+    figure_ids (e.g. "{manual_id}:fig-1-12"), the shape rrf_fuse() expects.
+
+    Both sides are cast to `halfvec` to match `figure_embeddings_hnsw_idx`
+    (schema.sql) -- an expression index is only usable by a query whose
+    expression matches it exactly, so dropping the cast here silently reverts
+    this to a sequential scan. Half precision shifts distances slightly; it
+    does not change what `should_fuse_image_index()` decides, which reads the
+    reranker's score and the top result's figure_number, never these
+    distances."""
     with conn.cursor() as cur:
         cur.execute(
             """
             SELECT figure_id FROM figure_embeddings
             WHERE manual_id = %s
-            ORDER BY embedding <=> %s::vector
+            ORDER BY embedding::halfvec(3072) <=> %s::halfvec(3072)
             LIMIT %s
             """,
             (manual_id, query_embedding, limit),

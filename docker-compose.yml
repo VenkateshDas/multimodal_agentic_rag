@@ -8,6 +8,14 @@ services:
       POSTGRES_DB: manual_rag
     ports:
       - "5432:5432"
+    # Docker gives a container 64MB of /dev/shm. Postgres backs a parallel
+    # index build with a shared memory segment sized from maintenance_work_mem,
+    # so building the HNSW index (src/agent/knowledge.py:optimize_indexes)
+    # failed with "could not resize shared memory segment ... No space left on
+    # device" -- and only on a table large enough for Postgres to choose a
+    # parallel build, i.e. exactly the corpus that needs the index. Must stay
+    # at or above HNSW_BUILD_MAINTENANCE_WORK_MEM.
+    shm_size: 1gb
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:

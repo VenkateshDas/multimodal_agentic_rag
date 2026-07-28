@@ -39,7 +39,7 @@ DEGRADED_ANSWER_TEMPLATE = (
 
 def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agent:
     collection = get_collection(collection_id)
-    knowledge = get_knowledge(table_name=collection.table_name)
+    knowledge = get_knowledge(table_name=collection.table_name, content_language=collection.content_language)
     return Agent(
         id=collection.agent_id,
         name=collection.agent_name,

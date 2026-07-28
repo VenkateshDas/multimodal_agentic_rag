@@ -288,6 +288,62 @@ def test_ingestion_runs_in_its_own_process_not_the_api_process():
     assert "src.ingestion.job_runner" in source
 
 
+def test_only_max_concurrent_workers_run_at_once(monkeypatch):
+    """A worker is a Docling parse plus RapidOCR on CPU. Uploading a batch of
+    documents used to start every one of them immediately and leave all of them
+    slower than if they had been queued."""
+    import threading
+
+    running = threading.Semaphore(0)
+    release = threading.Event()
+    started: list[str] = []
+
+    class _BlockingPopen:
+        def __init__(self, _argv):
+            started.append(_argv[-1])
+            running.release()
+
+        def wait(self):
+            release.wait(timeout=5)
+
+        def poll(self):
+            return None if not release.is_set() else 0
+
+    monkeypatch.setattr(ingestion, "MAX_CONCURRENT_WORKERS", 2)
+    monkeypatch.setattr(ingestion, "_worker_slots", threading.BoundedSemaphore(2))
+    monkeypatch.setattr(ingestion.subprocess, "Popen", _BlockingPopen)
+    monkeypatch.setattr(ingestion.jobs, "load", lambda job_id: {"status": "queued"})
+
+    for i in range(5):
+        ingestion._spawn_worker(f"job-{i}")
+
+    # Two get in; the rest must be waiting, not running.
+    assert running.acquire(timeout=5)
+    assert running.acquire(timeout=5)
+    assert not running.acquire(timeout=0.3), "a third worker started while two were already running"
+    assert len(started) == 2
+
+    release.set()
+
+
+def test_a_job_cancelled_while_queued_never_starts_its_worker(monkeypatch):
+    """Cancelling a job that has no process yet marks the row directly, since
+    there is nothing to signal. Without re-reading that status the queue would
+    happily launch it minutes later, once a slot freed."""
+    import threading
+
+    spawned: list[str] = []
+    monkeypatch.setattr(ingestion.subprocess, "Popen", lambda argv: spawned.append(argv[-1]))
+    monkeypatch.setattr(ingestion.jobs, "load", lambda job_id: {"status": "cancelled"})
+
+    ingestion._spawn_worker("job-gone")
+    for thread in threading.enumerate():
+        if thread.name == "ingestion-job-gone":
+            thread.join(timeout=5)
+
+    assert spawned == []
+
+
 def test_cancel_terminates_the_worker_process(client, monkeypatch):
     worker = _FakeWorker()
     ingestion._workers["job-1"] = worker

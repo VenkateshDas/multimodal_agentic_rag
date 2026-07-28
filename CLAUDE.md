@@ -49,6 +49,10 @@ internal network by default.
   table `manual_chunks`, via `src/agent/knowledge.py`). Both are keyed by the
   same `chunk_id`. If you change one, check whether the other needs the same
   change.
+- `src/agent/hybrid.py` — `IndexedHybridPgVector`, the `PgVector` subclass
+  that replaces Agno's `hybrid_search()` with a two-arm indexed RRF (HNSW
+  arm + GIN arm). This is the only retrieval path the agent uses; see the
+  gotcha below before changing the shape of either statement.
 - `src/agent/collections.py` — registry mapping a `collection_id` to its
   PgVector table, agent identity, and persona/citation wording
   (`build_citation_system_prompt` in `instructions.py` is templated per
@@ -189,14 +193,35 @@ internal network by default.
   `upper() - 1`.
 - **Ingestion progress and cancellation are cooperative and step-scoped.**
   `run_ingestion(config, on_progress=..., should_cancel=...)` reports each of
-  the nine `INGESTION_STEPS` and checks for a cancel between them; the CLI
+  the ten `INGESTION_STEPS` and checks for a cancel between them; the CLI
   passes neither and is unaffected. Docling's `convert()` is one
   uninterruptible call, so a cancel during parsing lands when parsing ends.
   Figure understanding is the exception and the one that matters — on a
   figure-heavy document it dominates the runtime, so it reports per figure and
   checks before starting each one. If you add a pipeline step, add it to
-  `INGESTION_STEPS` too or the reported "step 4 of 9" describes the wrong work
+  `INGESTION_STEPS` too or the reported "step 4 of 10" describes the wrong work
   (`test_every_declared_step_is_reported_in_order`).
+- **`get_connection()` hands out a pooled connection, not a fresh one.**
+  Same `with get_connection() as conn:` call shape, but the context manager
+  returns the connection to a `psycopg_pool.ConnectionPool` instead of
+  closing it. Measured on this machine: 7.92 ms per connect-per-statement
+  against 0.64 ms pooled, at roughly 18 statements per turn. The pool is
+  built lazily on first use (the CLI, the API and each ingestion worker each
+  import `src.db` and only the ones that query should hold connections), and
+  sized small on purpose — Postgres allows 100 connections here and Agno
+  builds its own SQLAlchemy engines per collection on top of the same
+  ceiling. `check=ConnectionPool.check_connection` costs one round trip per
+  checkout and buys back the one failure mode pooling introduces: a
+  connection handed out dead after a Postgres restart.
+- **Ingestion workers are capped, and the wait happens on a thread.**
+  `MAX_CONCURRENT_INGESTION_WORKERS` (default: half the cores, never more
+  than four) bounds how many Docling parses run at once; uploading a batch
+  used to start every one of them and leave all of them slower than if they
+  had queued. `_spawn_worker` returns immediately and a daemon thread blocks
+  on the semaphore, so a queued job does not hold the request open. That
+  thread re-reads the job status before spawning: cancelling a job that has
+  no process yet marks the row directly, and without the re-check the queue
+  would launch it anyway once a slot freed.
 - **Ingestion runs in its own process, never in the API's.** It used to be
   `BackgroundTasks -> run_in_threadpool`. Docling's parse (plus RapidOCR on
   CPU) is heavy Python that holds the GIL, so a 304-page document starved the
@@ -248,6 +273,58 @@ internal network by default.
   excludes from the tool's exposed schema, same mechanism as `agent`/
   `session_state`/`images`. Don't add a bare `set()`/`list()` inside a tool
   function body expecting it to survive more than one call.
+- **`PgVector.optimize()` cannot be called — its GIN DDL is invalid.**
+  Agno 2.8.3's `_create_gin_index()` interpolates the language unquoted,
+  `f"USING GIN (to_tsvector({self.content_language}, content));"`, so
+  Postgres reads `english` as a column: `ERROR: column "english" does not
+  exist` (confirmed live). It creates the vector index first and then
+  raises, so calling it would fail an ingestion job at the last step with
+  its documents already committed.
+  `src/agent/knowledge.py:optimize_indexes()` issues both `CREATE INDEX IF
+  NOT EXISTS` statements directly, quoting the language as a literal (an
+  index expression must be immutable, which only the two-argument
+  `to_tsvector(regconfig, text)` is), under the index names Agno's own
+  `_index_exists()` looks for.
+- **Agno's `SearchType.hybrid` can reach neither index — hence
+  `src/agent/hybrid.py`.** `PgVector.hybrid_search()` has its full-text
+  predicate commented out (`# stmt = stmt.where(ts_vector.op("@@")(ts_query))`),
+  so there is nothing for GIN to serve, and it orders by an arithmetic
+  combination of vector distance and `ts_rank_cd`, which HNSW cannot serve —
+  HNSW only answers `ORDER BY embedding <=> $1 LIMIT n`.
+  `IndexedHybridPgVector` overrides `hybrid_search()` to run the two arms as
+  two separately-indexed queries fused by RRF; everything else (upsert,
+  `create()`, embedder, reranker, `Document` shape) is still Agno's.
+  Measured at 50k rows: Agno's shape 2271 ms (Parallel Seq Scan), vector arm
+  3.5 ms (`Index Scan using bench_hnsw`), text arm 1.3 ms on a selective
+  query (`Bitmap Index Scan on bench_gin`). Two properties are load-bearing
+  and invisible in the results — the vector arm must `ORDER BY` the bare
+  `<=>` operator (any arithmetic combination loses the index), and the text
+  arm's `to_tsvector` must render the language as a **literal** so it matches
+  the GIN index expression exactly. `build_statements()` is split out so
+  `tests/test_indexed_hybrid_search.py` can assert both without a database.
+  The text arm only uses GIN when the query is selective; on an unselective
+  one the planner correctly reverts to a scan, which is fine — selective
+  queries (part numbers, error codes) are where the keyword arm earns its
+  place.
+- **Agno's HNSW build config (`maintenance_work_mem = 2GB`) fails in
+  Docker.** Postgres backs a *parallel* index build with a shared memory
+  segment sized from that value, and Docker's default `/dev/shm` is 64MB:
+  `could not resize shared memory segment ... No space left on device`
+  (measured at both 512MB and 2GB). It does not fail on a small table —
+  Postgres only picks a parallel build once the table is big enough — so it
+  passes every test and then fails on the first corpus that actually needs
+  the index, silently, because the index build is deliberately non-fatal.
+  `docker-compose.yml` sets `shm_size: 1gb` on postgres and
+  `HNSW_BUILD_MAINTENANCE_WORK_MEM` defaults to `512MB`; keep shm at or above
+  it.
+- **`content_language` is baked into the GIN index expression**, so a
+  collection's language has to be right *before* its index is built —
+  changing it later means dropping and rebuilding. It is not cosmetic:
+  `to_tsvector('tamil', ...)` stems `ஒளியின்` to `ஒளி` and drops the
+  stopword `மற்றும்`, `to_tsvector('english', ...)` does neither, so the
+  BM25 half of hybrid search degrades to exact-surface-form matching on an
+  agglutinative language. Lives on `CollectionConfig`
+  (`src/agent/collections.py`), passed through `get_vector_db()`.
 - **A hardcoded similarity/distance threshold is not automatically a
   "proper" fix.** Before gating `fusion.should_fuse_image_index` (or
   anything similar) on a cosine-distance cutoff, measure real distances for

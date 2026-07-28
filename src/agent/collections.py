@@ -29,6 +29,15 @@ class CollectionConfig:
     persona: str
     citation_label: str
     citation_example: str
+    # Postgres text-search configuration for the BM25 half of hybrid search.
+    # Not cosmetic and not deferrable: `english` neither stems nor drops
+    # stopwords in Tamil, so an agglutinative language only ever matches on
+    # exact surface form -- measured, to_tsvector('tamil', ...) reduces
+    # "ஒளியின்" to "ஒளி" and drops "மற்றும்", to_tsvector('english', ...)
+    # does neither. It is also baked into the GIN index expression by
+    # knowledge.optimize_indexes(), so changing it later means dropping and
+    # rebuilding that index.
+    content_language: str = "english"
 
 
 COLLECTIONS: dict[str, CollectionConfig] = {
@@ -54,6 +63,7 @@ COLLECTIONS: dict[str, CollectionConfig] = {
         "good teacher would",
         citation_label="Textbook",
         citation_example="TN Grade 8 Science Textbook (Tamil Medium), Page 41. [FIG:p41-5]",
+        content_language="tamil",
     ),
 }
 

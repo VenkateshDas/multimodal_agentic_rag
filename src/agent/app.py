@@ -22,7 +22,7 @@ from src.agent.verification import (
 )
 from src.ingestion.object_store import presign_crop_url
 
-REASONING_MODEL_ID = "minimax/minimax-m3"
+REASONING_MODEL_ID = os.environ.get("REASONING_MODEL_ID", "google/gemini-3.5-flash-lite")
 
 RETRY_CORRECTION_PROMPT = (
     "Your previous answer's citation didn't match the retrieved text, or was missing a "

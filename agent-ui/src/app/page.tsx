@@ -16,7 +16,7 @@ const newSessionId = () =>
     : `session-${Date.now()}`
 
 const EMPTY_STATE = {
-  progress: { phase: 'thinking' as const, searches: 0, query: null },
+  progress: { phase: 'thinking' as const, searches: 0, query: null, limit: undefined },
   figures: [],
   citation: null,
   usage: null

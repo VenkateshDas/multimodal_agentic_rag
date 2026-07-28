@@ -16,6 +16,9 @@ export interface Progress {
   phase: ProgressPhase
   searches: number
   query: string | null
+  /** Sent by the server (src/agent/app.py TOOL_CALL_LIMIT). Optional because a
+   *  restored session snapshot predating it will not carry one. */
+  limit?: number
 }
 
 export interface FigureRef {

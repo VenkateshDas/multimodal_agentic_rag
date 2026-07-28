@@ -28,7 +28,8 @@ export function StatusPill() {
       )}
       {progress.searches > 0 && (
         <span className="tabular-nums">
-          {progress.searches}/6 searches
+          {progress.searches}
+          {progress.limit ? `/${progress.limit}` : ''} searches
         </span>
       )}
     </div>

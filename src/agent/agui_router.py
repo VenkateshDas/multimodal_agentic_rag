@@ -59,6 +59,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 
 from src.agent import evidence
+from src.agent.app import TOOL_CALL_LIMIT
 from src.agent.verification import verify_citation
 
 # Keys this router owns inside session_state. Everything else in there
@@ -77,7 +78,9 @@ def _initial_turn_state() -> dict[str, Any]:
     the session and should not blink to zero between turns.
     """
     return {
-        "progress": {"phase": "thinking", "searches": 0, "query": None},
+        # `limit` rides along so the UI never has to hardcode it; it showed
+        # "n/6" for a while after the agent moved to 12.
+        "progress": {"phase": "thinking", "searches": 0, "query": None, "limit": TOOL_CALL_LIMIT},
         "figures": [],
         "citation": None,
     }
@@ -238,7 +241,12 @@ async def _run_agent(agent: Agent, run_input: RunAgentInput, user_id: Optional[s
 
         final_chunk = completion_chunk or RunCompletedEvent()
 
-        session_state["progress"] = {"phase": "done", "searches": session_state["progress"].get("searches", 0), "query": None}
+        session_state["progress"] = {
+            "phase": "done",
+            "searches": session_state["progress"].get("searches", 0),
+            "query": None,
+            "limit": TOOL_CALL_LIMIT,
+        }
         session_state["figures"] = _figures_payload(final_chunk)
 
         verdict = verify_citation(_as_run_output(final_chunk, executed_tools))

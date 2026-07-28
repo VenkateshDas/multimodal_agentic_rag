@@ -25,6 +25,13 @@ from src.ingestion.object_store import presign_crop_url
 
 REASONING_MODEL_ID = os.environ.get("REASONING_MODEL_ID", "google/gemini-3.5-flash-lite")
 
+# Exported because the UI shows "n/LIMIT searches" while a run is in flight.
+# It was hardcoded as 6 in StatusPill.tsx, so raising the limit here silently
+# left the pill counting against the old number -- and it is the kind of
+# duplicate that only ever gets noticed by someone watching a run tick past
+# what the UI claims is the maximum. See build_agent() for why this value.
+TOOL_CALL_LIMIT = 12
+
 RETRY_CORRECTION_PROMPT = (
     "Your previous answer's citation didn't match the retrieved text, or was missing a "
     "'Verbatim source:' section. Try again: search the knowledge base if you haven't, "
@@ -143,7 +150,7 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # 3000-char-per-chunk cap and 5 results a call, 12 calls is roughly
         # 180k characters of retrieved text in one turn; 20 would be 300k,
         # which is back inside the range that produced the empty answers.
-        tool_call_limit=12,
+        tool_call_limit=TOOL_CALL_LIMIT,
         # gemini-3.5-flash-lite has a real vision endpoint on OpenRouter
         # (confirmed live, same as gemini-3.6-flash before it -- unlike
         # GLM-5.2, which forced this to False -- see git history), so

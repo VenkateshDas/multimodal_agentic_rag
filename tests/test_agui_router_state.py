@@ -264,3 +264,14 @@ def test_agui_router_still_answers_when_evidence_persistence_fails(monkeypatch):
 
     events = _collect(_FakeAgent([RunCompletedEvent(content="answer")]), _run_input({}))
     assert events[-1].type == EventType.RUN_FINISHED
+
+
+def test_progress_carries_the_tool_call_limit_so_the_ui_never_hardcodes_it():
+    """The status pill read "n/6 searches" from a literal in StatusPill.tsx.
+    When `tool_call_limit` went to 12 the pill kept counting against 6, so a
+    run visibly ticked past its own stated maximum. The limit now travels with
+    the progress state."""
+    from src.agent.app import TOOL_CALL_LIMIT
+    from src.agent.agui_router import _initial_turn_state
+
+    assert _initial_turn_state()["progress"]["limit"] == TOOL_CALL_LIMIT

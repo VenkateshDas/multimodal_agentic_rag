@@ -252,6 +252,21 @@ internal network by default.
   marks the row failed. Discarding that exit code is what made an OOM kill
   present as "Parsing pages" forever, with a Cancel button that had no process
   to signal.
+- **"RapidOCR returned empty result!" on the Tamil textbook is RapidOCR having
+  no Tamil model, and OCR was pointless on that document anyway.** Docling's
+  `auto` engine selects RapidOCR, which loads `ch_PP-OCRv4_det_mobile.pth` /
+  `ch_ptocr_mobile_v2.0_cls_mobile.pth` / `ch_PP-OCRv4_rec_mobile.pth` — the
+  Chinese/English set, whose recognition dictionary contains no Tamil, so it
+  returns nothing for every Tamil region. The text was coming from the
+  pypdfium2 text layer the whole time (that backend is pinned for a separate
+  reason, see the note above about scrambled vowel signs). Measured over the
+  first 100 pages in the container: **identical** Tamil character counts
+  (195,504 with OCR and without), 234,268 against 233,025 total characters,
+  for 348s against 196s — 44% of parse time to recover 0.5% of the characters,
+  Latin and digits inside figure bitmaps that the VLM figure step describes
+  anyway. `has_text_layer()` in `parse.py` now samples 20 pages and turns OCR
+  off when the document averages 200+ extractable characters per page. It is
+  **not** a memory fix — peak RSS only moved 3800MB to 3569MB.
 - **Docling's parse needs ~2.8GB in this container and gets OOM-killed at
   Docker's default memory.** Measured on the 304-page Tamil textbook: it dies
   at `peak_rss=2822MB, exit=137` against a 3.83GB VM already carrying ~610MB

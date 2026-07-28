@@ -325,9 +325,11 @@ def run_ingestion(
     checkpoint()
     logger.info("Parsing %s with Docling...", config.pdf_path)
     if config.page_range:
-        from src.ingestion.parse import build_converter
+        from src.ingestion.parse import build_converter, has_text_layer
 
-        result = build_converter().convert(str(config.pdf_path), page_range=config.page_range)
+        do_ocr = not has_text_layer(config.pdf_path)
+        logger.info("OCR %s: the PDF %s an extractable text layer.", "on" if do_ocr else "off", "lacks" if do_ocr else "has")
+        result = build_converter(do_ocr=do_ocr).convert(str(config.pdf_path), page_range=config.page_range)
         doc = result.document
     else:
         doc = parse_pdf(config.pdf_path)

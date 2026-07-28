@@ -246,7 +246,33 @@ internal network by default.
 - **A job left `running` belongs to a dead worker.** Workers do not survive a
   restart, and nothing else revisits the row, so it stays `running` forever and
   looks exactly like a hung job. `jobs.reap_orphans()` runs once at API startup
-  (`src/main.py`) and marks them failed with a message saying so.
+  (`src/main.py`) and marks them failed with a message saying so. That covers
+  the restart case only — for a worker that dies while the server keeps
+  running, `_record_worker_death()` checks `Popen.wait()`'s exit code and
+  marks the row failed. Discarding that exit code is what made an OOM kill
+  present as "Parsing pages" forever, with a Cancel button that had no process
+  to signal.
+- **Docling's parse needs ~2.8GB in this container and gets OOM-killed at
+  Docker's default memory.** Measured on the 304-page Tamil textbook: it dies
+  at `peak_rss=2822MB, exit=137` against a 3.83GB VM already carrying ~610MB
+  of postgres/minio/agent-ui. `dmesg` confirms `global_oom`, not a cgroup
+  limit. Things that were tested and are **not** the cause, so don't re-try
+  them: page count (the full 304 pages peaks no higher than 50 — memory is
+  bounded, not proportional, and the same parse completes at **1374MB** on the
+  macOS host), `generate_picture_images` (100 pages: 1145MB on, 1238MB off),
+  thread count (`OMP/MKL_NUM_THREADS=2` gives 2835MB against 8 threads'
+  2822MB), and x86 emulation (host and image are both arm64). The remaining
+  gap is a macOS/Linux platform difference that was not isolated. The remedy
+  is more memory for Docker, or a smaller PDF — **not** a page range, since
+  `run_ingestion()` skips by whole-PDF content hash and the range is not part
+  of it, so the second range is skipped rather than ingested.
+- **The worker cap has to account for memory, not just cores.**
+  `min(4, cpu_count // 2)` returned 4 on a machine with 8 CPUs and 3.83GB
+  given to Docker, where one parse peaks near 3GB — four of those could never
+  fit, and the failure mode is a SIGKILL mid-parse rather than merely being
+  slow. `_default_worker_count()` divides the real ceiling (cgroup limit, or
+  physical RAM when there is none — the kill here was a `global_oom`) by
+  `WORKER_MEMORY_BUDGET_BYTES` and takes the lower of that and the core cap.
 - **`AgentOS.serve(reload=True)` is expensive here and now dangerous.**
   uvicorn's StatReload polls every file under `/app`, which includes uploaded
   PDFs and exported figure crops in `data/` — measured at ~65% of a core

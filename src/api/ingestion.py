@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -50,10 +51,50 @@ _workers: dict[str, subprocess.Popen] = {}
 # It needs a ceiling rather than free rein: a worker is a Docling parse plus
 # RapidOCR on CPU, so uploading a dozen documents at once used to start a dozen
 # of them and leave every one of them slower than if they had been queued.
-# Half the cores, never more than four, overridable for a bigger machine.
-MAX_CONCURRENT_WORKERS = int(
-    os.environ.get("MAX_CONCURRENT_INGESTION_WORKERS") or min(4, max(1, (os.cpu_count() or 2) // 2))
-)
+#
+# Cores alone are the wrong ceiling, and picking them was a real bug: this
+# machine reports 8 CPUs and gave Docker 3.83GB, so the cap came out at 4
+# workers when memory has room for one. Measured on the 304-page Tamil
+# textbook, a single Docling parse grows about 24MB per page on top of a
+# ~150MB floor and the OOM killer took it at 2.8GB -- so the memory ceiling
+# binds long before the core count does, and the failure it produces is a
+# SIGKILL mid-parse rather than merely being slow.
+WORKER_MEMORY_BUDGET_BYTES = int(os.environ.get("INGESTION_WORKER_MEMORY_BUDGET_BYTES") or 2 * 1024**3)
+
+
+def _memory_ceiling_bytes() -> Optional[int]:
+    """What the OOM killer is actually working against.
+
+    The kill measured here was a `global_oom` -- no per-container limit was
+    set, so the binding number was the whole VM's RAM. A cgroup limit, when
+    one is set, is the tighter of the two and wins.
+    """
+    ceilings = []
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            with open(path) as handle:
+                ceilings.append(int(handle.read().strip()))
+        except (OSError, ValueError):
+            continue
+    try:
+        ceilings.append(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    # cgroup v2 writes the literal "max" when unlimited, and v1 writes a
+    # number so large it means the same thing; both are filtered by taking the
+    # minimum against physical RAM.
+    return min(ceilings) if ceilings else None
+
+
+def _default_worker_count() -> int:
+    by_cores = min(4, max(1, (os.cpu_count() or 2) // 2))
+    ceiling = _memory_ceiling_bytes()
+    if ceiling is None:
+        return by_cores
+    return max(1, min(by_cores, ceiling // WORKER_MEMORY_BUDGET_BYTES))
+
+
+MAX_CONCURRENT_WORKERS = int(os.environ.get("MAX_CONCURRENT_INGESTION_WORKERS") or _default_worker_count())
 _worker_slots = threading.BoundedSemaphore(MAX_CONCURRENT_WORKERS)
 
 
@@ -85,11 +126,48 @@ def _spawn_worker(job_id: str) -> None:
             worker = subprocess.Popen([sys.executable, "-m", "src.ingestion.job_runner", job_id])
             _workers[job_id] = worker
             try:
-                worker.wait()
+                exit_code = worker.wait()
             finally:
                 _workers.pop(job_id, None)
+        _record_worker_death(job_id, exit_code)
 
     threading.Thread(target=_run_when_a_slot_frees, name=f"ingestion-{job_id}", daemon=True).start()
+
+
+def _record_worker_death(job_id: str, exit_code: int) -> None:
+    """A worker that dies without writing its own terminal status.
+
+    `run_ingestion()` records `done`/`error`/`cancelled` itself, so normally
+    there is nothing to do here. But a worker killed by a signal never runs
+    another line of Python: measured live, Docling's parse of a 304-page
+    textbook reached 2.8GB RSS and the Docker VM's OOM killer took it
+    (`Out of memory: Killed process ... (python)`, `global_oom`). The row was
+    left `running` with no process behind it, and `reap_orphans()` only looks
+    at startup, so the UI sat on "Parsing pages" indefinitely with a Cancel
+    button that had nothing to signal.
+    """
+    status = (jobs.load(job_id) or {}).get("status")
+    if status not in ("queued", "running"):
+        return
+
+    if exit_code == -signal.SIGKILL:
+        # Nothing in this pipeline sends SIGKILL -- cancel uses SIGTERM, and
+        # the worker records `cancelled` before exiting -- so on Linux this is
+        # the OOM killer essentially every time.
+        # Deliberately not "retry with a page range": `run_ingestion()` skips
+        # by whole-PDF content hash, and the range is not part of that hash, so
+        # a second range of the same file would be skipped rather than ingested.
+        message = (
+            "The worker ran out of memory and was killed while parsing. Raise Docker's memory "
+            "limit, or split the PDF into smaller files and ingest them separately."
+        )
+    elif exit_code < 0:
+        message = f"The worker was killed by signal {-exit_code} before it could record a result."
+    else:
+        message = f"The worker exited with code {exit_code} without recording a result."
+
+    logger.error("Ingestion job %s: %s", job_id, message)
+    jobs.set_status(job_id, "error", message)
 
 
 @router.post("/collections/{collection_id}/documents", status_code=202)

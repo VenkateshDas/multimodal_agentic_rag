@@ -305,6 +305,7 @@ def test_only_max_concurrent_workers_run_at_once(monkeypatch):
 
         def wait(self):
             release.wait(timeout=5)
+            return 0
 
         def poll(self):
             return None if not release.is_set() else 0
@@ -313,6 +314,7 @@ def test_only_max_concurrent_workers_run_at_once(monkeypatch):
     monkeypatch.setattr(ingestion, "_worker_slots", threading.BoundedSemaphore(2))
     monkeypatch.setattr(ingestion.subprocess, "Popen", _BlockingPopen)
     monkeypatch.setattr(ingestion.jobs, "load", lambda job_id: {"status": "queued"})
+    monkeypatch.setattr(ingestion.jobs, "set_status", lambda *a, **k: None)
 
     for i in range(5):
         ingestion._spawn_worker(f"job-{i}")
@@ -324,6 +326,12 @@ def test_only_max_concurrent_workers_run_at_once(monkeypatch):
     assert len(started) == 2
 
     release.set()
+    # The three queued threads have to finish while the fakes above are still
+    # installed. Left to drain after teardown they call the real jobs.load(),
+    # reach the live database, and have deadlocked against each other there.
+    for thread in threading.enumerate():
+        if thread.name.startswith("ingestion-job-"):
+            thread.join(timeout=5)
 
 
 def test_a_job_cancelled_while_queued_never_starts_its_worker(monkeypatch):
@@ -405,3 +413,99 @@ def test_delete_document_rejects_a_manual_that_is_not_in_this_collection(client,
 def test_delete_and_reindex_reject_an_unknown_collection(client):
     assert client.delete("/collections/nope/documents/x").status_code == 404
     assert client.post("/collections/nope/documents/x/reindex").status_code == 404
+
+
+def test_a_worker_killed_mid_parse_marks_its_job_failed_instead_of_leaving_it_running(monkeypatch):
+    """Found live on the 304-page Tamil textbook: Docling's parse reached
+    2.8GB RSS and the Docker VM's OOM killer SIGKILLed the worker. A signalled
+    process never runs another line of Python, so it wrote no terminal status,
+    and `worker.wait()`'s exit code was being discarded -- the row stayed
+    `running` with nothing behind it, `reap_orphans()` only looks at startup,
+    and the UI sat on "Parsing pages" forever offering a Cancel with no process
+    to signal."""
+    import signal
+    import threading
+
+    recorded: list[tuple] = []
+
+    class _KilledPopen:
+        def __init__(self, _argv):
+            pass
+
+        def wait(self):
+            return -signal.SIGKILL
+
+    done = threading.Event()
+
+    def _set_status(job_id, status, error=None):
+        recorded.append((job_id, status, error))
+        done.set()
+
+    # `queued` when the queue checks whether to launch, `running` afterwards --
+    # the worker marks itself running as its first act.
+    statuses = iter(["queued", "running"])
+
+    monkeypatch.setattr(ingestion.subprocess, "Popen", _KilledPopen)
+    monkeypatch.setattr(ingestion.jobs, "load", lambda job_id: {"status": next(statuses, "running")})
+    monkeypatch.setattr(ingestion.jobs, "set_status", _set_status)
+
+    ingestion._spawn_worker("job-oom")
+
+    assert done.wait(timeout=5)
+    job_id, status, error = recorded[0]
+    assert (job_id, status) == ("job-oom", "error")
+    assert "ran out of memory" in error
+
+
+def test_a_worker_that_recorded_its_own_result_is_not_overwritten_when_it_exits(monkeypatch):
+    """`run_ingestion()` writes `done`/`error`/`cancelled` itself, and a cancel
+    is a SIGTERM the worker handles before exiting -- neither may be clobbered
+    by the exit-code check above."""
+    import signal
+    import threading
+
+    recorded: list[tuple] = []
+
+    class _CancelledPopen:
+        def __init__(self, _argv):
+            pass
+
+        def wait(self):
+            return -signal.SIGTERM
+
+    statuses = iter(["queued", "cancelled"])
+
+    monkeypatch.setattr(ingestion.subprocess, "Popen", _CancelledPopen)
+    monkeypatch.setattr(ingestion.jobs, "load", lambda job_id: {"status": next(statuses, "cancelled")})
+    monkeypatch.setattr(ingestion.jobs, "set_status", lambda *a: recorded.append(a))
+
+    ingestion._spawn_worker("job-cancelled")
+
+    for thread in threading.enumerate():
+        if thread.name == "ingestion-job-cancelled":
+            thread.join(timeout=5)
+    assert recorded == []
+
+
+def test_the_worker_cap_accounts_for_memory_not_just_cores(monkeypatch):
+    """The cap was derived from `cpu_count() // 2` alone. Measured on the real
+    machine that broke: 8 CPUs and 3.83GB given to Docker produced a cap of 4,
+    while a single Docling parse of the 304-page textbook grew past 2.8GB and
+    was OOM-killed. Four of those never fit."""
+    monkeypatch.setattr(ingestion.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(ingestion, "WORKER_MEMORY_BUDGET_BYTES", 2 * 1024**3)
+
+    monkeypatch.setattr(ingestion, "_memory_ceiling_bytes", lambda: int(3.83 * 1024**3))
+    assert ingestion._default_worker_count() == 1
+
+    monkeypatch.setattr(ingestion, "_memory_ceiling_bytes", lambda: 32 * 1024**3)
+    assert ingestion._default_worker_count() == 4, "memory should never raise the cap above the core limit"
+
+    monkeypatch.setattr(ingestion, "_memory_ceiling_bytes", lambda: 512 * 1024**2)
+    assert ingestion._default_worker_count() == 1, "a machine below one budget still has to run one worker"
+
+
+def test_an_unreadable_memory_ceiling_falls_back_to_the_core_count(monkeypatch):
+    monkeypatch.setattr(ingestion.os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(ingestion, "_memory_ceiling_bytes", lambda: None)
+    assert ingestion._default_worker_count() == 4

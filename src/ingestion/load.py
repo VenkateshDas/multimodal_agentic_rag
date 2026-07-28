@@ -22,6 +22,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Callable, Dict
 
 from agno.knowledge.document.base import Document as AgnoDocument
 from psycopg import Connection
@@ -34,9 +35,19 @@ from src.ingestion.chunking import Section, SectionBuilder, build_section_paths
 from src.ingestion.figure_prompt import FigureUnderstanding, understand_figures_batch
 from src.ingestion.image_embedder import embed_figure_images_batch
 from src.ingestion.object_store import ensure_bucket_exists, get_object_store_client, upload_crop
-from src.ingestion.parse import DocBlock, FigureCrop, TableBlock, compute_version_hash, extract_blocks, parse_pdf
+from src.ingestion.parse import (
+    DocBlock,
+    FigureCrop,
+    TableBlock,
+    compute_version_hash,
+    count_pdf_pages,
+    extract_blocks,
+    parse_pdf,
+)
 
 logger = logging.getLogger(__name__)
+
+ProgressCallback = Callable[[Dict[str, Any]], None]
 
 
 def _patch_agno_document_embed_to_respect_precomputed_embeddings() -> None:
@@ -109,6 +120,32 @@ def _batch_embed_texts(embedder, texts: list[str]) -> list[list[float] | None]:
         return [None] * len(texts)
     embeddings, _usage = asyncio.run(embedder.async_get_embeddings_batch_and_usage(texts))
     return embeddings
+
+
+class IngestionCancelled(RuntimeError):
+    """Raised at a checkpoint when `should_cancel()` says to stop.
+
+    Cancellation is cooperative and checked between steps -- Docling's
+    `convert()` is one uninterruptible call, so a cancel requested during
+    parsing takes effect when parsing finishes. Figure understanding is the
+    exception and the one that matters: it is the longest step on a
+    figure-heavy document, and it checks before starting each figure.
+    """
+
+
+# Named for the UI's progress list. Order matches run_ingestion() exactly; a
+# step added there must be added here or the reported indices go wrong.
+INGESTION_STEPS = (
+    "Hashing the PDF",
+    "Parsing pages",
+    "Understanding figures",
+    "Uploading figure crops",
+    "Embedding figure images",
+    "Building sections",
+    "Writing sections, figures and tables",
+    "Embedding chunk text",
+    "Updating the search index",
+)
 
 
 @dataclass
@@ -197,6 +234,8 @@ def _upload_crops_concurrently(minio_client, manual_id: str, figures: list[Figur
 
 async def _run_figure_understanding(
     blocks: list[DocBlock],
+    on_done: Callable[[int], None] | None = None,
+    should_cancel: Callable[[], bool] | None = None,
 ) -> dict[str, tuple[FigureCrop, FigureUnderstanding]]:
     """Runs Qwen3.5-9B over every figure in the document, concurrency-limited.
     Returns figure_number -> (crop, understanding)."""
@@ -212,7 +251,7 @@ async def _run_figure_understanding(
         return {}
 
     batch_input = [(fig.image, fig.caption, context) for fig, context in jobs]
-    results = await understand_figures_batch(batch_input)
+    results = await understand_figures_batch(batch_input, on_done=on_done, should_cancel=should_cancel)
 
     return {fig.figure_number: (fig, understanding) for (fig, _ctx), understanding in zip(jobs, results)}
 
@@ -244,8 +283,35 @@ def _figure_number_for_step(section: Section, step_index: int, figure_understand
     return best_fig_number
 
 
-def run_ingestion(config: IngestConfig) -> None:
+def run_ingestion(
+    config: IngestConfig,
+    on_progress: "ProgressCallback | None" = None,
+    should_cancel: "Callable[[], bool] | None" = None,
+) -> None:
+    """`on_progress` and `should_cancel` are optional and default to the CLI's
+    behaviour (report nothing, never cancel), so `python -m src.ingestion.load`
+    is unaffected."""
+
+    def report(step_index: int, current: int | None = None, total: int | None = None) -> None:
+        if on_progress is None:
+            return
+        on_progress(
+            {
+                "step": INGESTION_STEPS[step_index],
+                "step_index": step_index + 1,
+                "step_count": len(INGESTION_STEPS),
+                "current": current,
+                "total": total,
+            }
+        )
+
+    def checkpoint() -> None:
+        if should_cancel is not None and should_cancel():
+            raise IngestionCancelled(f"Ingestion of {config.manual_id!r} was cancelled.")
+
     init_schema()
+    report(0)
+    checkpoint()
     version_hash = compute_version_hash(config.pdf_path)
 
     with get_connection() as conn:
@@ -253,6 +319,8 @@ def run_ingestion(config: IngestConfig) -> None:
             logger.info("Manual %s (hash %s) already ingested, skipping.", config.manual_id, version_hash[:12])
             return
 
+    report(1)
+    checkpoint()
     logger.info("Parsing %s with Docling...", config.pdf_path)
     if config.page_range:
         from src.ingestion.parse import build_converter
@@ -273,9 +341,20 @@ def run_ingestion(config: IngestConfig) -> None:
         sum(1 for b in blocks if b.kind == "figure"),
     )
 
-    figure_understandings = asyncio.run(_run_figure_understanding(blocks))
+    figure_count = sum(1 for b in blocks if b.kind == "figure")
+    report(2, 0, figure_count)
+    checkpoint()
+    figure_understandings = asyncio.run(
+        _run_figure_understanding(
+            blocks,
+            on_done=(lambda done: report(2, done, figure_count)) if on_progress else None,
+            should_cancel=should_cancel,
+        )
+    )
     logger.info("Ran figure understanding on %d figures.", len(figure_understandings))
 
+    report(3)
+    checkpoint()
     minio_client = get_object_store_client()
     ensure_bucket_exists(minio_client)
 
@@ -285,9 +364,13 @@ def run_ingestion(config: IngestConfig) -> None:
     crop_paths = {n: _save_crop(config.manual_id, crop) for n, crop in zip(fig_numbers, crops)}
     uploaded_keys = _upload_crops_concurrently(minio_client, config.manual_id, crops)
     crop_object_keys = dict(zip(fig_numbers, uploaded_keys))
+    report(4, 0, len(crops))
+    checkpoint()
     embedded_vectors = embed_figure_images_batch([crop.image for crop in crops])
     figure_embeddings = dict(zip(fig_numbers, embedded_vectors))
 
+    report(5)
+    checkpoint()
     tables_by_number = _merge_tables_by_number(blocks)
 
     sections = SectionBuilder().build(blocks)
@@ -297,15 +380,30 @@ def run_ingestion(config: IngestConfig) -> None:
     vector_db = get_vector_db(table_name=get_collection(config.collection_id).table_name)
     vector_db.create()
 
+    # Last checkpoint. Everything below happens inside one transaction that is
+    # committed at the end, so cancelling here would leave nothing behind
+    # anyway -- but it also means a cancel arriving now is honoured only after
+    # the write finishes, which is fast compared to parsing and figure work.
+    report(6, 0, len(sections))
+    checkpoint()
+
     with get_connection() as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """
-                INSERT INTO manuals (manual_id, vendor, product_model, title, source_url, version_hash)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                ON CONFLICT (manual_id) DO NOTHING
+                INSERT INTO manuals (manual_id, vendor, product_model, title, source_url, version_hash, page_count)
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (manual_id) DO UPDATE SET page_count = EXCLUDED.page_count
                 """,
-                (config.manual_id, config.vendor, config.product_model, config.title, config.source_url, version_hash),
+                (
+                    config.manual_id,
+                    config.vendor,
+                    config.product_model,
+                    config.title,
+                    config.source_url,
+                    version_hash,
+                    count_pdf_pages(config.pdf_path),
+                ),
             )
 
             section_ids = {s.index: f"{config.manual_id}:sec-{s.index}" for s in sections}
@@ -463,6 +561,7 @@ def run_ingestion(config: IngestConfig) -> None:
                         figure_number=fig_number,
                     )
 
+            report(7, 0, len(pending_chunks))
             embeddings = _batch_embed_texts(vector_db.embedder, [c.content for c in pending_chunks])
             agno_documents: list[AgnoDocument] = []
             for chunk, embedding in zip(pending_chunks, embeddings):
@@ -504,6 +603,7 @@ def run_ingestion(config: IngestConfig) -> None:
 
         conn.commit()
 
+    report(8, 0, len(agno_documents))
     if agno_documents:
         vector_db.upsert(content_hash=version_hash, documents=agno_documents)
         logger.info("Pushed %d chunks into Agno's PgVector search index.", len(agno_documents))

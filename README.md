@@ -1,4 +1,4 @@
-# Multimodal Agentic RAG
+# DocuAssist
 
 Agentic RAG over PDFs that answers with **verified citations and real
 figure images**, not just text. Point it at a repair manual, a textbook,
@@ -7,8 +7,10 @@ becomes its own isolated, switchable **collection**.
 
 Built on [Docling](https://github.com/docling-project/docling) for PDF
 parsing, [Agno](https://github.com/agno-agi/agno) for the agent framework,
-Postgres + pgvector for storage, and the open-source Agno Agent UI as the
-chat frontend. Every model call (agent reasoning, figure understanding,
+Postgres + pgvector for storage, and a purpose-built
+[assistant-ui](https://github.com/assistant-ui/assistant-ui) frontend
+speaking the [AG-UI protocol](https://github.com/ag-ui-protocol/ag-ui), so
+any AG-UI client can drive the same agents. Every model call (agent reasoning, figure understanding,
 text/image embeddings) is routed through [OpenRouter](https://openrouter.ai) —
 one API key, no direct OpenAI/Google key required.
 
@@ -28,10 +30,15 @@ one API key, no direct OpenAI/Google key required.
   retries once, then degrades to a raw-chunk dump rather than presenting an
   unverified answer as confident. A separate image-grounding gate strips any
   attached figure that doesn't match what was actually cited.
-- **Multi-collection, switchable in the existing UI.** Each ingested
-  document gets its own Postgres vector table and its own agent, registered
-  together in AgentOS — switching between them is just picking a different
-  agent from the Agent UI's built-in picker. No custom switcher UI needed.
+- **Multi-collection, switchable in one click.** Each ingested document
+  gets its own Postgres vector table, its own agent, and its own AG-UI
+  endpoint (`POST /{collection_id}/agui`), all registered from one entry in
+  `src/agent/collections.py`.
+- **The UI shows the work, not just the answer.** Collapsible per-answer
+  tool trace (every search, its query, the passages it returned), collapsible
+  reasoning, the verbatim-quote card with the citation gate's own
+  verified/unverified verdict, grounded figure crops, and live session token
+  and cost totals under the composer.
 - **Fast, batched ingestion.** Figure understanding, image embedding, and
   text embedding all run concurrently/batched rather than one blocking
   network call per chunk — a several-hundred-page PDF ingests in minutes,
@@ -80,10 +87,18 @@ use case as a starting point for a new one.
 
 ## Switch collections
 
-Open `http://localhost:3000` and use the agent picker in the sidebar — each
-registered collection appears as its own agent. That's the whole switching
-mechanism; no extra configuration needed once a collection is registered
-and ingested.
+Open `http://localhost:3000` and pick a collection from the switcher in the
+top bar. The list comes from `GET /collections`, which serves
+`src/agent/collections.py` directly — registering a collection is all it
+takes to make it appear.
+
+## Ingest from the browser
+
+`http://localhost:3000/knowledge` runs the same pipeline as the CLI, with
+the same arguments (manual id, vendor, title, source URL, product model,
+page range), plus job status and per-collection corpus counts. A large
+backfill still belongs in `docker compose run --rm ingestion` — the page is
+a front door onto the pipeline, not a replacement for it.
 
 ## Local (non-Docker) development
 
@@ -95,7 +110,9 @@ uv run python -m src.ingestion.load data/raw_pdfs/your-document.pdf --page-start
 uv run python -m src.main   # AgentOS on localhost:7777 -- still needs `docker compose up -d postgres`
 ```
 
-For the Agent UI in dev mode: `npm run dev --prefix agent-ui` (localhost:3000, hot reload).
+For the frontend in dev mode: `npm run dev --prefix agent-ui` (localhost:3000,
+hot reload). Note that `next build` type-checks far more strictly than
+`next dev`.
 
 `PG_URL` in `.env` is written for Docker's internal network by default —
 point it at `localhost` instead when running ingestion or scripts outside
@@ -112,9 +129,10 @@ uv run pytest
 ```
 src/
   ingestion/   Docling parse -> section/chunk building -> figure understanding -> embed -> load
-  agent/       Agent construction, collection registry, citation/image-grounding gates, search tool
+  agent/       Agent construction, collection registry, citation/image-grounding gates, search tool, AG-UI transport
+  api/         Collection registry + ingestion REST routes (mounted on the same FastAPI app)
   db.py        Postgres connection helpers
-agent-ui/      Agno Agent UI (Next.js chat frontend)
+agent-ui/      assistant-ui frontend (Next.js): chat + knowledge base pages
 scripts/       One-off eval/smoke-test scripts
 tests/         Unit + regression tests
 ```

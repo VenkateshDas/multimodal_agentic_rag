@@ -159,7 +159,18 @@ def verify_citation(run_output: RunOutput) -> VerificationResult:
 # natural language in any tongue -- instructions.py explicitly tells the
 # model to emit this exact bracket marker unmodified/untranslated, so it
 # survives regardless of what language the rest of the answer is in.
-FIGURE_CITATION_PATTERN = re.compile(r"\[FIG:([\w-]+)\]")
+# The closing bracket is optional. Found live: a model routinely ends its
+# answer with the marker as the very last thing it writes and omits the "]"
+# (32 of 174 stored answers containing a marker, across several
+# REASONING_MODEL_IDs). With the bracket mandatory, `verify_image_grounding`
+# saw an empty cited-figure set, `_drop_ungrounded_images` stripped a
+# correctly-retrieved and correctly-relevant figure, and the answer rendered
+# with no image at all -- the exact failure the system-note nudge in
+# src/agent/tools.py was added to prevent, reappearing one layer down.
+# "[FIG:" is not natural language in any tongue, so nothing else in an answer
+# can produce a false positive here; requiring the bracket bought no
+# precision and cost real recall.
+FIGURE_CITATION_PATTERN = re.compile(r"\[FIG:([\w-]+)\]?")
 
 
 def extract_figure_numbers_from_citation_block(content: str) -> set[str]:

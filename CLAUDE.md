@@ -1,13 +1,16 @@
 # CLAUDE.md
 
-Agentic RAG over an HP printer service manual. Full design in
+DocuAssist -- agentic RAG over PDFs (an HP printer service manual and a
+Tamil-medium school textbook, so far). Full design in
 [docs/mvp_product_spec.md](docs/mvp_product_spec.md); real bugs and why fixes
 look the way they do in [docs/design_decisions_and_lessons_learned.md](docs/design_decisions_and_lessons_learned.md).
 
 ## Stack
 
 Python 3.10+, `uv`, Docling (PDF parsing), Agno + AgentOS (agent framework),
-Postgres + pgvector, Next.js Agent UI. All model calls (GLM-5.2 for agent
+Postgres + pgvector, and a Next.js frontend built on `assistant-ui` talking
+AG-UI (`ag-ui-protocol` on the server, `@assistant-ui/react-ag-ui` +
+`@ag-ui/client` in the browser). All model calls (GLM-5.2 for agent
 reasoning, Qwen3.5-9B for figure understanding, `text-embedding-3-small` for
 embeddings) go through OpenRouter — there is no direct OpenAI key in use.
 
@@ -16,7 +19,8 @@ embeddings) go through OpenRouter — there is no direct OpenAI key in use.
 ```bash
 docker compose up -d --build              # postgres + agentos (7777) + agent-ui (3000)
 docker compose run --rm ingestion data/raw_pdfs/hp-printer-manual.pdf --page-start 1 --page-end 60
-uv run pytest                             # whole suite, ~24 tests, run before every commit
+uv run pytest                             # whole suite, run before every commit
+npm run build --prefix agent-ui           # `next build` type-checks far harder than `next dev`
 uv run pytest tests/test_chunking_strategy.py -k some_test   # single test, prefer this while iterating
 uv run python -m scripts.run_eval         # 5 hand-verified scenarios against the live agent
 ```
@@ -55,7 +59,26 @@ internal network by default.
   per entry. Don't assume single-document, HP-manual-shaped behavior
   anywhere in `src/ingestion/` or `src/agent/` — this project ingests more
   than one document family (currently also a Tamil-medium school textbook)
-  through the same pipeline.
+  through the same pipeline. The frontend never hardcodes this registry; it
+  reads `GET /collections` (`src/api/collections.py`).
+- `src/agent/agui_router.py` — the chat transport: `POST
+  /{collection_id}/agui`, an adaptation of
+  `agno.os.interfaces.agui.router` that reuses Agno's own
+  handlers/StreamState for event mapping and adds four keys to
+  `session_state` (`progress`, `figures`, `citation`, `usage`). It does not
+  buffer or retry — it *reports* the citation verdict after the run. See
+  the AG-UI gotchas below before adding a fifth key or a new event type.
+- `src/api/` — the non-agent HTTP surface mounted on the same FastAPI app
+  (`src/main.py` passes it to `AgentOS(base_app=...)`): `collections.py`
+  (registry + per-collection corpus stats), `ingestion.py` (upload, job list,
+  delete/reindex a document) and `sessions.py` (chat history list, restore,
+  rename, delete). `ingestion.py` calls `run_ingestion()` exactly as the CLI does;
+  it is a second front door onto the pipeline, never a second implementation.
+- `agent-ui/` — Next.js + `assistant-ui`. `components/chat/` is the thread
+  (tool trace, reasoning, citation card, figure cards, usage footer,
+  retrieval slide-over); `app/knowledge/` is the ingestion page.
+  `lib/searchManual.ts` and `lib/citation.ts` hold the two parsers that
+  must not be duplicated per component.
 - `src/agent/tools.py` — `create_search_manual_tool()`: the custom
   `search_manual` tool, the only path that attaches figure images to an
   answer. Falls back to the parallel `figure_embeddings` visual-similarity
@@ -63,11 +86,15 @@ internal network by default.
   carry a confident figure reference of its own. Per-run state (image
   dedup, fusion budget) is keyed by Agno's injected `run_context.run_id` —
   see the gotcha below before changing this.
-- `src/agent/app.py` — `build_agent()` + `ask_with_citation_gate()`: every
-  answer must pass `verify_citation()` (does the "Verbatim source:" quote
-  actually appear in this turn's own tool-call results?) or it retries once,
-  then degrades to a raw-chunk dump rather than presenting an unverified
-  answer as confident.
+- `src/agent/app.py` — `build_agent()` + `ask_with_citation_gate()`:
+  `verify_citation()` asks whether the "Verbatim source:" quote actually
+  appears in this turn's own tool-call results. `ask_with_citation_gate()`
+  retries once and then degrades to a raw-chunk dump, but it is used only by
+  `scripts/run_eval.py` and tests — the live serving path
+  (`agui_router.py`) streams unbuffered and surfaces the verdict as a
+  verified/unverified badge instead. Wiring the retry into the live path
+  would add a full second model call to the latency of every failed answer;
+  that was considered and deliberately not done.
 - `src/agent/instructions.py` — the citation-discipline system prompt. Any
   change here needs to be checked against what `verify_citation()` actually
   enforces (see "gate vs. prompt" gotcha below) — they were written
@@ -82,6 +109,12 @@ internal network by default.
   GLM-5.2 (`src/agent/app.py`) and Qwen3.5-9B (`src/ingestion/figure_prompt.py`)
   need `extra_body={"reasoning": {"enabled": False}}` or the visible answer
   can come back empty even with a generous `max_tokens`.
+- **OpenRouter only reports `usage.cost` when the request asks for it.**
+  `extra_body={"usage": {"include": True}}` in `build_agent()` is what makes
+  `metrics.cost` non-null and the UI's session cost footer show a number.
+  When a model/gateway still reports nothing, the footer shows tokens only —
+  do not add a hardcoded per-model price table as a fallback, a silently
+  stale number is worse than a missing one.
 - **The citation gate only ever checks the current turn's tool results.**
   Don't add instruction text telling the agent it may skip searching and
   reuse conversation history — it will occasionally do so, and `verify_citation`
@@ -91,6 +124,107 @@ internal network by default.
   Docker's port mapping even though `docker exec` curl succeeds (same network
   namespace). `AGENT_OS_HOST=0.0.0.0` is set in `docker-compose.yml` — don't
   remove it.
+- **`AgentOS.get_app()` strips any `CORSMiddleware` already on `base_app`**
+  and reinstalls its own. Set browser origins with
+  `AgentOS(cors_allowed_origins=[...])` (`FRONTEND_ORIGIN` in
+  `docker-compose.yml`) — hand-set `Access-Control-*` headers on a
+  `StreamingResponse` are silently overwritten.
+- **AG-UI `CustomEvent` never reaches a React component.**
+  `@assistant-ui/react-ag-ui` (0.0.46) parses `CUSTOM` but no hook exposes
+  it. Anything structured the UI needs has to go through `session_state` →
+  `STATE_SNAPSHOT` → `useAgUiState()`. Don't add a custom event and expect
+  to read it.
+- **assistant-ui replays the last `STATE_SNAPSHOT` as the next run's input
+  state.** Per-turn keys (`figures`, `citation`, `progress`) must be reset
+  immediately after `RUN_STARTED` or the previous answer's evidence stays on
+  screen for the whole of the next answer's streaming. `usage` is cumulative
+  and deliberately not reset.
+  (`test_agui_router_clears_figures_before_next_turn_streams`.)
+- **`useAgUiState()` is thread-scoped, so it can only describe the newest
+  answer.** Reading `figures`/`citation` straight from it made every earlier
+  answer's figure cards and verdict badge vanish the moment the next question
+  started. Each answer captures its own into a message-id-keyed map
+  (`agent-ui/src/components/chat/TurnEvidence.tsx`), and the same values are
+  persisted per run in `run_ui_evidence` (`src/agent/evidence.py`) so restored
+  sessions can seed that map.
+- **Nothing Agno persists can reconstruct that evidence.**
+  `store_media=False` scrubs images out of the stored run, and the
+  `session_state` Agno saves alongside a run is snapshotted *before*
+  `agui_router.py` computes figures/verdict — a restored run reads
+  `{"phase": "writing", "figures": []}`. Rebuilding figures from the
+  `[FIG:<n>]` markers in the answer text is the tempting shortcut and is
+  wrong: markers are what the model claims, `run_output.images` is what the
+  grounding gate approved.
+- **`HttpAgent({initialMessages})` does not seed the UI.** It only sets what
+  the agent sends upstream; the runtime's message repository is untouched, so
+  a restored thread renders empty. `adapters.history.load()` is the supported
+  hydration path, and the `state` it returns is what `useAgUiState()` reads —
+  one call restores both messages and the usage footer.
+- **A stored run's question is `input.input_content`, not `run_input`.**
+  `run_input` is `RunSchema`'s flattening for Agno's own `/sessions` API and
+  does not exist on the raw `ai.agno_sessions` row. Reading it gave every
+  restored thread the title "New chat" and dropped every user turn.
+- **The AG-UI runtime keeps its message repository across an `agent` prop
+  swap.** The runtime provider is mounted with `key={collectionId}`
+  (`agent-ui/src/app/page.tsx`); without it the previous collection's
+  answers stay on screen after switching, looking like the new agent
+  produced them.
+- **`CREATE TABLE IF NOT EXISTS` is a silent no-op against an existing table
+  of a different shape.** `ingestion_jobs` already existed in dev databases
+  from an earlier prototype without a `params` column, so the job list
+  failed with "column params does not exist"; the fix is an
+  `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` next to the CREATE, same as
+  `figures.crop_object_key` in `schema.sql`.
+- **"Retrieval can't see the rest of the book" is usually a page-range or a
+  short PDF, not a retrieval bug.** Reported once as broken retrieval; the
+  source PDF was a 30-page extract, fully indexed. Check
+  `select manual_id, page_count from manuals` against
+  `min(lower(page_range)), max(upper(page_range)) - 1 from sections` before
+  looking anywhere else. `manuals.page_count` (recorded by
+  `count_pdf_pages()`) and the `/stats` coverage line exist so this is visible
+  in the UI instead of being diagnosed by SQL.
+- **`sections.page_range` is written with `'[]'` bounds but Postgres
+  normalises every `int4range` to `'[)'`.** `upper()` is therefore the last
+  page PLUS ONE — claimed a 30-page PDF had 31 indexed pages until
+  `upper() - 1`.
+- **Ingestion progress and cancellation are cooperative and step-scoped.**
+  `run_ingestion(config, on_progress=..., should_cancel=...)` reports each of
+  the nine `INGESTION_STEPS` and checks for a cancel between them; the CLI
+  passes neither and is unaffected. Docling's `convert()` is one
+  uninterruptible call, so a cancel during parsing lands when parsing ends.
+  Figure understanding is the exception and the one that matters — on a
+  figure-heavy document it dominates the runtime, so it reports per figure and
+  checks before starting each one. If you add a pipeline step, add it to
+  `INGESTION_STEPS` too or the reported "step 4 of 9" describes the wrong work
+  (`test_every_declared_step_is_reported_in_order`).
+- **Ingestion runs in its own process, never in the API's.** It used to be
+  `BackgroundTasks -> run_in_threadpool`. Docling's parse (plus RapidOCR on
+  CPU) is heavy Python that holds the GIL, so a 304-page document starved the
+  event loop completely: every endpoint including `/health` and the cancel
+  endpoint timed out for the whole parse, and the UI sat on "Loading…".
+  `src/api/ingestion.py` now spawns `python -m src.ingestion.job_runner
+  <job_id>` and keeps the `Popen` handle; measured after the change, the API
+  answered in 14-200ms while the same parse ran at 125% CPU. Do not move this
+  back in-process to "avoid a subprocess".
+- **Cancel is SIGTERM to that process.** The worker records `cancelled` and
+  `os._exit`s wherever it is, including mid-`convert()` — which the previous
+  cooperative between-steps check could never interrupt, on the longest step of
+  the biggest documents. Nothing is half-written: every Postgres write happens
+  in one transaction near the end of `run_ingestion()`.
+- **A job left `running` belongs to a dead worker.** Workers do not survive a
+  restart, and nothing else revisits the row, so it stays `running` forever and
+  looks exactly like a hung job. `jobs.reap_orphans()` runs once at API startup
+  (`src/main.py`) and marks them failed with a message saying so.
+- **`AgentOS.serve(reload=True)` is expensive here and now dangerous.**
+  uvicorn's StatReload polls every file under `/app`, which includes uploaded
+  PDFs and exported figure crops in `data/` — measured at ~65% of a core
+  continuously while the server itself used 0.3%. It also orphans ingestion
+  workers when it restarts the server. Reload is opt-in via
+  `AGENT_OS_RELOAD=true`; the container runs without it.
+- **`run_ingestion()` skips by PDF content hash, and the page range is not
+  part of that hash.** Re-uploading the same file to widen a page range
+  ingests nothing and returns silently. `src/api/ingestion.py` checks the
+  hash up front and reports the job as `skipped` rather than `done`.
 - **Docling's `SectionHeaderItem.level` is flat (`1`) for this manual.**
   `_reparent_table_of_contents_children()` in `chunking.py` recovers real
   hierarchy from a TOC-bullet heuristic. Don't assume `heading_level` alone
@@ -133,6 +267,13 @@ the function under test. Run the eval scenarios (`scripts/run_eval.py`) after
 any change to `src/agent/`, not just the unit tests — the citation gate is
 much easier to break in ways unit tests with synthetic `RunOutput`s won't
 catch than to break in ways they will.
+
+`tests/test_agui_router_state.py` drives `_run_agent` with a fake agent and
+asserts on the emitted AG-UI events, so the four `session_state` keys are
+covered without a live model. `agent-ui/` has **no** JS test runner — the
+frontend is verified by `npm run build` (strict type-check) plus running it;
+`lib/citation.ts` and `lib/searchManual.ts` are the two places where that
+gap actually costs something, so change them carefully.
 
 ## Conventions
 

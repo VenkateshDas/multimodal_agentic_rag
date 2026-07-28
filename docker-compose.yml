@@ -28,6 +28,10 @@ services:
       # unreachable through Docker's port mapping -- must bind all
       # interfaces inside the container for the host port mapping to work.
       AGENT_OS_HOST: 0.0.0.0
+      # AgentOS.get_app() strips any CORSMiddleware already installed on the
+      # base app and reinstalls its own, so this is the only place the browser
+      # origin can be allowed from (src/main.py). Comma-separated.
+      FRONTEND_ORIGIN: http://localhost:3000
       # MINIO_ENDPOINT: container-network address, used for all read/write
       # data operations. MINIO_PUBLIC_ENDPOINT: address the end user's
       # browser can actually reach, used ONLY to sign presigned URLs (see
@@ -52,6 +56,9 @@ services:
     build:
       context: ./agent-ui
       dockerfile: Dockerfile
+      args:
+        # Reached from the browser, not from inside the compose network.
+        NEXT_PUBLIC_AGENTOS_URL: http://localhost:7777
     container_name: manual-agent-rag-agent-ui
     ports:
       - "3000:3000"

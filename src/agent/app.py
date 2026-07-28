@@ -22,7 +22,7 @@ from src.agent.verification import (
 )
 from src.ingestion.object_store import presign_crop_url
 
-REASONING_MODEL_ID = "google/gemini-3.5-flash-lite"
+REASONING_MODEL_ID = "minimax/minimax-m3"
 
 RETRY_CORRECTION_PROMPT = (
     "Your previous answer's citation didn't match the retrieved text, or was missing a "
@@ -61,7 +61,15 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
             # response_message.reasoning, separate from `content`, so it doesn't
             # corrupt the citation-gate text) -- surfaced to the Agent UI's
             # thinking/reasoning panel via RunOutput.reasoning_content.
-            extra_body={"reasoning": {"exclude": False}},
+            extra_body={
+                "reasoning": {"exclude": False},
+                # OpenRouter only reports usage.cost when the request asks for
+                # it; agno maps that straight onto metrics.cost
+                # (agno/models/openai/chat.py), which is what the UI's session
+                # token/cost footer reads. Without this the footer can only
+                # show token counts.
+                "usage": {"include": True},
+            },
         ),
         db=PostgresDb(db_url=db_url),
         knowledge=knowledge,

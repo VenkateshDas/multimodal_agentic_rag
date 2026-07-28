@@ -67,6 +67,11 @@ CREATE TABLE IF NOT EXISTS figures (
 -- alongside it during migration, dropped once every row is re-ingested.
 ALTER TABLE figures ADD COLUMN IF NOT EXISTS crop_object_key TEXT;
 
+-- Total pages in the source PDF, as distinct from how many were indexed.
+-- ALTER for the same reason as crop_object_key above: the table predates the
+-- column. NULL for anything ingested before this shipped.
+ALTER TABLE manuals ADD COLUMN IF NOT EXISTS page_count INT;
+
 -- Parallel visual-similarity index over figure crops (spec section 5.1) --
 -- deliberately separate from chunks/manual_chunks, a different embedding
 -- space (google/gemini-embedding-2, 3072-dim, confirmed live -- the spec's
@@ -114,6 +119,12 @@ CREATE TABLE IF NOT EXISTS chunks (
     embedding      vector(1536),
     metadata       JSONB NOT NULL
 );
+
+-- The `ingestion_jobs` table is deliberately NOT here: it is an audit record
+-- for the Knowledge Base page, not part of the citation-grade corpus, and the
+-- pipeline neither reads nor needs it. It is created lazily by
+-- src/api/ingestion.py so that ingesting via `docker compose run --rm
+-- ingestion ...` stays completely independent of the HTTP API.
 
 CREATE INDEX IF NOT EXISTS chunks_embedding_hnsw ON chunks USING hnsw (embedding vector_cosine_ops);
 CREATE INDEX IF NOT EXISTS chunks_manual_id_idx ON chunks (manual_id);

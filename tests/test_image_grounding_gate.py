@@ -42,6 +42,27 @@ def test_verify_image_grounding_passes_for_a_non_english_answer():
     assert verify_image_grounding(_run_with(answer, images)) is True
 
 
+def test_verify_image_grounding_accepts_a_marker_whose_closing_bracket_the_model_dropped():
+    """Found live: when the marker is the last thing in the answer the model
+    often stops without writing "]" (32 of 174 stored answers containing a
+    marker). The figure was retrieved correctly and cited correctly, and the
+    grounding gate stripped it anyway -- the answer rendered with no image."""
+    answer = (
+        "The M855 has four stacked trays.\n\n"
+        "Manual: HP Printer Service Manual, page 1, Repair Manual overview. [FIG:p1-2"
+    )
+    images = [Image(url="http://localhost:9000/crops/m1/p1-2.png", id="m1:fig-p1-2")]
+    assert verify_image_grounding(_run_with(answer, images)) is True
+
+
 def test_extract_figure_numbers_from_citation_block_ignores_step_and_page_numbers():
     content = "Manual: HP Printer Service Manual, Page 44, Steps 1-3. [FIG:1-12]"
     assert extract_figure_numbers_from_citation_block(content) == {"1-12"}
+
+
+def test_extract_figure_numbers_still_rejects_a_different_figure_when_the_bracket_is_missing():
+    """Tolerating the missing bracket must not tolerate the wrong figure."""
+    content = "Manual: HP Printer Service Manual, page 1. [FIG:p1-2"
+    assert extract_figure_numbers_from_citation_block(content) == {"p1-2"}
+    images = [Image(url="http://localhost:9000/crops/m1/p9-9.png", id="m1:fig-p9-9")]
+    assert verify_image_grounding(_run_with(content, images)) is False

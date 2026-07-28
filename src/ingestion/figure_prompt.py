@@ -23,6 +23,7 @@ import base64
 import io
 import json
 import logging
+from typing import Callable
 import os
 from dataclasses import dataclass, field
 
@@ -215,6 +216,8 @@ def _fallback_understanding() -> FigureUnderstanding:
 
 async def understand_figures_batch(
     figures: list[tuple[Image.Image, str, str]],  # (image, caption, numbered_step_text)
+    on_done: "Callable[[int], None] | None" = None,
+    should_cancel: "Callable[[], bool] | None" = None,
 ) -> list[FigureUnderstanding]:
     """Concurrency-limited async batch -- OpenRouter has no batch-API discount
     (spec section 5/8), so this bounded-concurrency loop is the cost control.
@@ -227,14 +230,28 @@ async def understand_figures_batch(
     failure is isolated and degrades to a fallback description instead."""
     client = _client()
     semaphore = asyncio.Semaphore(MAX_CONCURRENT_FIGURE_CALLS)
+    completed = 0
 
     async def _bounded_call(image: Image.Image, caption: str, step_text: str) -> FigureUnderstanding:
+        nonlocal completed
         async with semaphore:
+            # Checked here rather than only around the whole batch: on a
+            # figure-heavy document this is the longest step of the whole
+            # pipeline, so a cancel that had to wait for it would feel like
+            # the button did nothing. Figures already in flight finish.
+            if should_cancel is not None and should_cancel():
+                raise asyncio.CancelledError
             try:
                 return await understand_figure(client, image, caption, step_text)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 logger.warning("Figure understanding failed for caption=%r, using fallback.", caption, exc_info=True)
                 return _fallback_understanding()
+            finally:
+                completed += 1
+                if on_done is not None:
+                    on_done(completed)
 
     tasks = [_bounded_call(image, caption, step_text) for image, caption, step_text in figures]
     return await asyncio.gather(*tasks)

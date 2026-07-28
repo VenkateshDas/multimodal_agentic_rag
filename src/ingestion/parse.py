@@ -99,6 +99,24 @@ def _ref_number_from_caption(pattern: re.Pattern, caption: str, fallback_index: 
     return f"p{page_number}-{fallback_index}"
 
 
+def count_pdf_pages(pdf_path: Path) -> int | None:
+    """How many pages the source PDF actually has.
+
+    Recorded so the UI can say "pages 1-30 of 30 indexed" rather than just
+    "30 sections". Without it there is no way to tell a fully-indexed 30-page
+    extract from a 865-page manual truncated by a page range -- which is
+    exactly how a correctly-indexed 30-page file got reported as a retrieval
+    bug. Best-effort: a page count is never worth failing an ingestion over.
+    """
+    try:
+        import pypdfium2
+
+        with pypdfium2.PdfDocument(str(pdf_path)) as pdf:
+            return len(pdf)
+    except Exception:
+        return None
+
+
 def parse_pdf(pdf_path: Path) -> DoclingDocument:
     converter = build_converter()
     result = converter.convert(str(pdf_path))

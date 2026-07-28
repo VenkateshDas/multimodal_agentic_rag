@@ -5,6 +5,10 @@ description = "Add your description here"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
+    # agno.os.interfaces.agui.router imports `ag_ui` at module load and raises
+    # ImportError without it -- src/agent/agui_router.py reuses that module's
+    # handlers, so this is a hard dependency, not an extra.
+    "ag-ui-protocol>=0.1.19",
     "agno>=2.8.3",
     "boto3>=1.35.0",
     "docling>=2.115.0",

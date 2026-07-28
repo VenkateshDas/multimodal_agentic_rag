@@ -178,7 +178,54 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # from being replayed turn after turn.
         store_media=False,
         add_history_to_context=True,
-        num_history_runs=5,
+        # Raised from 5 once max_tool_calls_from_history stopped history from
+        # carrying retrieved chunks (see below). Measured over 508 stored runs:
+        # 89-95% of every replayed byte was tool results, so a history run now
+        # costs roughly a twentieth of what it did -- questions average 66
+        # characters and answers 606, against 9,933 for a tool result. Ten runs
+        # of prose is cheaper than the five runs of prose-plus-evidence this
+        # replaces.
+        #
+        # `num_history_runs`, NOT `num_history_messages`: Agno drops
+        # `num_history_messages` with a warning when both are set
+        # (agno/agent/agent.py:567), and a message count is the wrong unit here
+        # anyway -- one run is 3 to 30 messages depending on how many times the
+        # model reformulated its query, so a message budget silently keeps a
+        # different number of turns for every conversation.
+        num_history_runs=10,
+        # History keeps the questions and the answers; it drops the raw
+        # retrieved chunks that produced them. Two reasons, in order of
+        # importance.
+        #
+        # 1. Correctness. Measured over 445 stored runs (excluding
+        #    RETRY_CORRECTION_PROMPT runs, which are expected not to search):
+        #    20.8% of turn-2-and-later runs made ZERO tool calls, against 5.9%
+        #    of first turns -- 3.5x more likely to answer straight from
+        #    replayed evidence despite rule 1 in instructions.py saying to
+        #    search every time even when it believes it already did. 18 of
+        #    those went further and quoted replayed history in their "Verbatim
+        #    source:" section. verify_citation() only ever sees THIS run's
+        #    tool results, so every one of those is passed=False no matter how
+        #    good the answer was. The prompt was losing to ~29,000 characters
+        #    of contrary evidence in the same window; removing the evidence is
+        #    what actually fixes it.
+        # 2. Cost. Tool results are 76% of all stored message content, and
+        #    89-95% of what gets replayed. On the Tamil collection that is
+        #    ~2.6x more expensive per character than on the HP manual (77,741
+        #    input tokens per run against 21,873, measured), because Tamil
+        #    tokenizes far worse.
+        #
+        # 0 is a real value, not a disabled one -- the guard is
+        # `is not None` (agno/agent/_messages.py:1267), so an empty keep-set
+        # drops every history tool result. Assistant messages that had only
+        # tool calls are dropped with them and ones with prose keep the prose
+        # (agno/utils/message.py:119-134), so no orphaned tool_call reference
+        # ever reaches the provider.
+        #
+        # This CANNOT affect the citation gate: the filter runs on
+        # `history_copy` alone, before the current turn's messages are
+        # appended, so run_output.tools is untouched.
+        max_tool_calls_from_history=0,
         instructions=build_citation_system_prompt(
             persona=collection.persona,
             citation_label=collection.citation_label,

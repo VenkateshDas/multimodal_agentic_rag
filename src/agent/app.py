@@ -13,6 +13,7 @@ from agno.run.agent import RunOutput
 from src.agent.collections import DEFAULT_COLLECTION_ID, get_collection
 from src.agent.instructions import build_citation_system_prompt
 from src.agent.knowledge import get_knowledge
+from src.agent.structure import create_document_outline_tool
 from src.agent.tools import create_search_manual_tool, get_figure_by_id
 from src.agent.verification import (
     VerificationResult,
@@ -102,7 +103,13 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # against it (it may or may not be Gemini-3-family / affected). Do
         # not re-add ReasoningTools (or anything else that forces
         # multi-turn tool calling) without checking this live first.
-        tools=[create_search_manual_tool(knowledge)],
+        tools=[
+            create_search_manual_tool(knowledge),
+            # Structural questions ("what is the last chapter?") have no
+            # answer in the text -- no chunk says it is the last one -- so
+            # search alone can only guess, and did (see src/agent/structure.py).
+            create_document_outline_tool(collection.table_name, collection.citation_label),
+        ],
         # Found live: asked a two-part question about content outside the
         # ingested page range, the model reformulated and re-searched 7
         # times in one turn (rule 1's "always search, even if you think you
@@ -122,7 +129,21 @@ def build_agent(db_url: str, collection_id: str = DEFAULT_COLLECTION_ID) -> Agen
         # search per step of a multi-figure procedure, see _dedupe_images'
         # "3 figures across 6 searches" note) without leaving room for
         # unbounded reformulation past it.
-        tool_call_limit=6,
+        #
+        # Raised from 6 once `document_outline` joined the toolset. Two things
+        # changed: a structural question now costs one deterministic call
+        # instead of a run of increasingly desperate reformulations, and a
+        # legitimate "summarise this whole chapter" needs an outline lookup
+        # plus several content searches, which 6 could not fund.
+        #
+        # Not 20. The failure this limit exists for is that retrieved text
+        # accumulates across calls and the model's mandatory reasoning is
+        # billed against the same `max_tokens` as the visible answer, so the
+        # run completes with empty content and the UI waits forever. At the
+        # 3000-char-per-chunk cap and 5 results a call, 12 calls is roughly
+        # 180k characters of retrieved text in one turn; 20 would be 300k,
+        # which is back inside the range that produced the empty answers.
+        tool_call_limit=12,
         # gemini-3.5-flash-lite has a real vision endpoint on OpenRouter
         # (confirmed live, same as gemini-3.6-flash before it -- unlike
         # GLM-5.2, which forced this to False -- see git history), so

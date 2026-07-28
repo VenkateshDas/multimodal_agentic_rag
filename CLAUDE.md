@@ -442,3 +442,35 @@ gap actually costs something, so change them carefully.
 - Don't reintroduce the `procedure`-only chunking model — it was replaced on
   purpose (see decision #1 in the lessons-learned doc) after a real prose
   section silently lost all its content under it.
+- **A structural question has no answer in the text, so search cannot find
+  it.** Asked "what is the last chapter?", the agent searched six times, found
+  unit numbers scattered through the results, and answered "probably Unit 16".
+  The Tamil textbook runs to Unit 23. No chunk anywhere says which chapter is
+  last, so no number of tool calls fixes it -- `src/agent/structure.py`'s
+  `document_outline` reads `sections.order_index` instead. It is deliberately
+  **not** named `*search*`: `verify_citation()` treats any tool whose name
+  contains "search" as a source of quotable text, and an outline is derived
+  metadata, so an answer leaning on it still has to search for the words it
+  quotes.
+- **`document_outline` needs two tiers, and each ingested document exercises
+  only one.** The HP manual has 586 bookmarks, so its `heading_level` is real
+  and top-level headings are its chapters. The Tamil textbook has none, so
+  1404 of its 1408 sections sit at level 1 and the chapter number has to come
+  from the title text (`21.7 ...`, `23.6.1 ...`), which recovers units 1-23
+  contiguously. Only the dotted form counts -- a bare `5 . Remove one screw.`
+  is a step Docling misread as a heading, and would otherwise invent chapters.
+- **`tool_call_limit` is 12, and 20 is not better.** The limit exists because
+  retrieved text accumulates across calls while the model's mandatory
+  reasoning is billed against the same `max_tokens` as the visible answer, so
+  the run completes empty and the UI waits forever. At the 3000-char chunk cap
+  and 5 results a call, 12 is ~180k characters in one turn and 20 is ~300k,
+  back inside the range that produced the empty answers. Measured after
+  `document_outline` shipped: the same "last chapter, summarise it completely"
+  question went from 11 tool calls to 8, because one deterministic lookup
+  replaces a run of reformulations.
+- **A model will quietly normalise a quote in an inflected language.** The
+  Tamil answer quoted `கோப்புகள்` where the corpus has `கோப்புகளை` -- one
+  dropped case ending, which reads better and fails the gate, correctly.
+  Rule 3 in `instructions.py` now says explicitly not to change inflections,
+  fix apparent spelling, or tidy spacing. That closed it: gate `passed=False`
+  to `passed=True` on the same question.

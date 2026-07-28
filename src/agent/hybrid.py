@@ -118,7 +118,12 @@ class IndexedHybridPgVector(PgVector):
     ) -> List[Document]:
         try:
             query_embedding = self.embedder.get_embedding(query)
-            if query_embedding is None:
+            # Agno's OpenAIEmbedder returns `[]`, not None, when the call
+            # fails (a missing API key, a gateway error). Empty reaches
+            # Postgres as `'[]'` and comes back as "vector must have at least
+            # 1 dimension" wrapped in a SQLAlchemy traceback, which says
+            # nothing about the actual cause.
+            if not query_embedding:
                 logger.error("Could not embed query: %r", query)
                 return []
 

@@ -31,7 +31,7 @@ from psycopg.types.json import Json
 from src.agent.collections import DEFAULT_COLLECTION_ID, get_collection
 from src.agent.knowledge import get_vector_db, optimize_indexes
 from src.db import get_connection, init_schema
-from src.ingestion.chunking import Section, SectionBuilder, build_section_paths
+from src.ingestion.chunking import Section, SectionBuilder, breadcrumb, build_section_paths
 from src.ingestion.figure_prompt import FigureUnderstanding, understand_figures_batch
 from src.ingestion.image_embedder import embed_figure_images_batch
 from src.ingestion.object_store import ensure_bucket_exists, get_object_store_client, upload_crop
@@ -44,6 +44,7 @@ from src.ingestion.parse import (
     extract_blocks,
     parse_pdf,
 )
+from src.ingestion.outline import apply_outline_levels, read_pdf_outline
 
 logger = logging.getLogger(__name__)
 
@@ -331,6 +332,9 @@ def run_ingestion(
     else:
         doc = parse_pdf(config.pdf_path)
     blocks = extract_blocks(doc)
+    heading_count = sum(1 for b in blocks if b.kind == "heading")
+    matched_headings = apply_outline_levels(blocks, read_pdf_outline(config.pdf_path))
+    logger.info("PDF outline accounted for %d of %d headings.", matched_headings, heading_count)
     logger.info(
         "Parsed %d blocks (%d headings, %d paragraphs, %d list items, %d warnings, %d tables, %d figures).",
         len(blocks),
@@ -506,7 +510,12 @@ def run_ingestion(
 
             for section in sections:
                 section_id = section_ids[section.index]
-                preamble = "\n".join([section.title, *section.warnings]).strip()
+                # Every chunk leads with the breadcrumb rather than the bare
+                # section title -- see chunking.breadcrumb for why, and note
+                # that `sections.full_text` above deliberately keeps the plain
+                # title, since that column is the citation-grade record.
+                heading = breadcrumb(config.title, section_paths[section.index])
+                preamble = "\n".join([heading, *section.warnings]).strip()
                 figures_bound_to_a_step: set[str] = set()
 
                 if section.steps:
@@ -534,14 +543,16 @@ def run_ingestion(
                     # real manual's "Supported paper types for the input trays
                     # and duplexer" section (page 31): intro-only content with
                     # no list items was silently unindexed end-to-end.
-                    insert_chunk(f"{section_id}:body", section, "section_body", section.full_text, step_range="body")
+                    insert_chunk(
+                        f"{section_id}:body", section, "section_body", section.body_text(heading), step_range="body"
+                    )
 
                 for table_number in section.table_numbers:
                     table = tables_by_number.get(table_number)
                     if table is None:
                         continue
-                    heading = f"{section.title} -- Table {table.caption or table.table_number}".strip(" -")
-                    content = f"{heading}\n{table.markdown}"
+                    table_heading = f"{heading} -- Table {table.caption or table.table_number}".strip(" -")
+                    content = f"{table_heading}\n{table.markdown}"
                     insert_chunk(f"{section_id}:table-{table_number}", section, "table", content, table_number=table_number)
 
                 for fig_number in section.figure_numbers:
@@ -559,7 +570,7 @@ def run_ingestion(
                         f"{section_id}:figure-{fig_number}",
                         section,
                         "figure",
-                        f"{section.title}\n{understanding.as_vlm_description_text()}",
+                        f"{heading}\n{understanding.as_vlm_description_text()}",
                         figure_number=fig_number,
                     )
 

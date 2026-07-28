@@ -38,11 +38,18 @@ internal network by default.
 - `src/ingestion/parse.py` — Docling walks the whole PDF in one pass
   (`iterate_items()`, not page-grouped) into flat `DocBlock`s: heading,
   paragraph, list_item, warning, table, figure.
+- `src/ingestion/outline.py` — real heading depth, read from the PDF's own
+  bookmark tree with `pypdfium2` and matched onto Docling's heading blocks by
+  normalized title plus page. Docling's own `heading_level` is uniformly 1
+  for both documents here, so this is where the hierarchy actually comes
+  from. Best-effort by design: a PDF with no outline (the Tamil textbook has
+  zero bookmarks) leaves the blocks untouched.
 - `src/ingestion/chunking.py` — `SectionBuilder` turns the flat blocks into a
   real section/subsection hierarchy (`Section.parent_index`,
   `section_path`). This is a **section-first** model, not a
   procedure-first one — see decision #1 in the lessons-learned doc before
-  "simplifying" it back to procedures-only.
+  "simplifying" it back to procedures-only. `breadcrumb()` here is what every
+  retrieval chunk leads with instead of its bare section title.
 - `src/ingestion/load.py` — writes to *two* places every ingestion run:
   the source-of-truth `manuals/sections/tables/figures/chunks` tables
   (`src/ingestion/schema.sql`) AND Agno's own PgVector index (schema `ai`,
@@ -250,10 +257,44 @@ internal network by default.
   part of that hash.** Re-uploading the same file to widen a page range
   ingests nothing and returns silently. `src/api/ingestion.py` checks the
   hash up front and reports the job as `skipped` rather than `done`.
-- **Docling's `SectionHeaderItem.level` is flat (`1`) for this manual.**
-  `_reparent_table_of_contents_children()` in `chunking.py` recovers real
-  hierarchy from a TOC-bullet heuristic. Don't assume `heading_level` alone
-  is reliable for a different source manual without re-checking.
+- **Docling's `SectionHeaderItem.level` is flat (`1`) for both documents
+  here, and the hierarchy comes from the PDF's bookmarks instead.** Measured
+  before `src/ingestion/outline.py` existed: 82 of 92 sections had a
+  `section_path` that was just their own title. Heading depth is resolved in
+  three tiers — the PDF outline (`apply_outline_levels`), then "a heading the
+  outline doesn't mention nests one level under the last one it did", then
+  `_reparent_table_of_contents_children()`'s TOC-bullet heuristic. That third
+  tier now runs **only when every heading level is still 1**: an exact title
+  match is a weaker signal than the PDF's own tree and can only move a
+  correctly-placed section somewhere worse. Don't ungate it — and don't
+  delete it either, the Tamil textbook has zero bookmarks and it is the only
+  tier that fires there.
+- **Docling numbers pages absolutely even under `page_range`** —
+  `Page(page_no=i + 1)` over the whole document
+  (`docling/pipeline/base_pipeline.py`). That is what lets `outline.py` match
+  a bookmark's page against a `DocBlock.page_number` directly for any
+  `--page-start`, and every one of the 57 headings matched in the HP manual
+  agreed on the page exactly.
+- **A chunk's text leads with the breadcrumb; `sections.full_text` does
+  not.** `Section.body_text(heading)` takes the heading to lead with, so the
+  retrieval chunk gets `Manual > Chapter > Section > Subsection` and the
+  `sections` row — the citation-grade record — keeps the plain title. The
+  breadcrumb goes in `content` rather than into the embedding alone on
+  purpose: retrieval is hybrid, and the GIN index is built on `content`, so
+  that is the only place it also reaches the BM25 arm. **It has been measured
+  and it does not currently help retrieval** — A/B'd against a shadow table
+  with the same chunks and the same hierarchy but bare leaf titles, over 36
+  questions: recall@25 34/36 either way, hit@1 27 against 26. On a
+  single-document corpus the ancestors are shared by every sibling, so they
+  dilute as often as they disambiguate. It is kept as a phase-2 prerequisite,
+  not because it is earning anything today. Do not spend an LLM call per
+  chunk writing a richer context sentence on the strength of it.
+- **Agno's `OpenAIEmbedder.get_embedding()` returns `[]`, not `None`, when
+  the call fails.** An empty list is falsy but not `None`, so a `is None`
+  guard passes it straight through to Postgres, which answers `vector must
+  have at least 1 dimension` wrapped in a SQLAlchemy traceback that says
+  nothing about the missing API key that actually caused it
+  (`src/agent/hybrid.py`).
 - **Multi-page tables arrive as multiple `TableItem`s sharing a table
   number.** Never key them into a plain dict comprehension — that's a silent
   last-page-wins bug that already happened once (`_merge_tables_by_number()`

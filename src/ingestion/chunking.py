@@ -54,14 +54,21 @@ class Section:
         content lives entirely in child sections."""
         return bool(self.steps or self.intro or self.warnings or self.table_numbers)
 
-    @property
-    def full_text(self) -> str:
-        parts = [self.title]
+    def body_text(self, heading: str | None = None) -> str:
+        """`heading` replaces the section's own title at the top of the text.
+        The chunks written for retrieval pass the full breadcrumb there (see
+        `breadcrumb` and `src/ingestion/load.py`); `sections.full_text`, which
+        is the citation-grade record, keeps the plain title."""
+        parts = [self.title if heading is None else heading]
         parts.extend(self.intro)
         parts.extend(self.warnings)
         for i, step in enumerate(self.steps, start=1):
             parts.append(f"Step {i}: {step}")
         return "\n".join(p for p in parts if p)
+
+    @property
+    def full_text(self) -> str:
+        return self.body_text()
 
 
 def build_section_paths(sections: list[Section]) -> dict[int, str]:
@@ -85,6 +92,26 @@ def build_section_paths(sections: list[Section]) -> dict[int, str]:
     for section in sections:
         resolve(section)
     return paths
+
+
+def breadcrumb(document_title: str, section_path: str) -> str:
+    """What a retrieval chunk leads with, instead of its bare section title.
+
+    A step chunk reading "Rotate the blue handles and pull the unit straight
+    out" shares almost no vocabulary with "how do I remove the fuser" -- the
+    words that would connect them live in the ancestors of the section the
+    step is in, and nowhere in the chunk. Prepending the breadcrumb puts them
+    in the embedded text, and because retrieval here is hybrid, in the
+    `to_tsvector` the BM25 arm searches as well.
+
+    This is the deterministic part of Anthropic's contextual-retrieval
+    result (contextual embeddings plus BM25 cut top-20 retrieval failures by
+    49%) and it is free: `section_path` is already computed for every
+    section. The LLM-written context sentence is the paid remainder and is
+    deliberately not done here -- measure this first.
+    """
+    parts = [p for p in (document_title.strip(), section_path.strip()) if p]
+    return " > ".join(parts)
 
 
 def _normalize_title(text: str) -> str:
@@ -177,7 +204,15 @@ class SectionBuilder:
                 if block.figure.figure_number not in section.figure_numbers:
                     section.figure_numbers.append(block.figure.figure_number)
 
-        _reparent_table_of_contents_children(sections)
+        # Tier three, and only when the tiers above it produced nothing. The
+        # heuristic exists for the case where every heading level is 1
+        # (src/ingestion/outline.py describes tiers one and two); once real
+        # depth is present, letting an exact title match reparent a section
+        # the PDF's own bookmark tree already placed can only move it
+        # somewhere worse. Not hypothetical in either direction -- the HP
+        # manual has 586 bookmarks and the Tamil textbook has none.
+        if len({s.heading_level for s in sections if s.heading_level}) <= 1:
+            _reparent_table_of_contents_children(sections)
         return sections
 
 

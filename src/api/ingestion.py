@@ -59,7 +59,12 @@ _workers: dict[str, subprocess.Popen] = {}
 # ~150MB floor and the OOM killer took it at 2.8GB -- so the memory ceiling
 # binds long before the core count does, and the failure it produces is a
 # SIGKILL mid-parse rather than merely being slow.
-WORKER_MEMORY_BUDGET_BYTES = int(os.environ.get("INGESTION_WORKER_MEMORY_BUDGET_BYTES") or 2 * 1024**3)
+# Measured, not guessed: 100 pages of the Tamil textbook peak at 3569MB with
+# OCR off and 3800MB with it on, and the full 304 pages were OOM-killed at
+# 5292MB. 4GB is the smallest budget that does not let two workers overcommit
+# a machine this size -- an earlier 2GB guess allowed two, and two of these
+# never fit.
+WORKER_MEMORY_BUDGET_BYTES = int(os.environ.get("INGESTION_WORKER_MEMORY_BUDGET_BYTES") or 4 * 1024**3)
 
 
 def _memory_ceiling_bytes() -> Optional[int]:

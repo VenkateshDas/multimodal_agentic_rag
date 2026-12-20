@@ -44,6 +44,28 @@ one API key, no direct OpenAI/Google key required.
   network call per chunk — a several-hundred-page PDF ingests in minutes,
   not hours.
 
+## Architecture
+
+```mermaid
+flowchart LR
+    PDF["PDF Document"] --> Parse["Docling Parser\n(OCR skipped if text layer exists)"]
+    Parse --> Outline["Bookmark-Tree Section Hierarchy\n+ Prose, Table & Figure Chunks"]
+    Outline --> Vision["Batched VLM Figure Understanding\n+ Text & Image Embeddings"]
+    Vision --> DB["Postgres + pgvector\n(Post-Ingest Hybrid Indexes)"]
+    DB --> Agent["Agno Agent + Document Outline Tool\n(Per-Collection Endpoint)"]
+    Agent --> Gate["Citation Gate &\nImage-Grounding Gate"]
+    Gate --> UI["Next.js / assistant-ui\n(AG-UI Protocol)"]
+```
+
+## Design Decisions
+
+- **Skip OCR on extractable PDFs:** Text-layer PDFs bypass OCR during ingestion (`src/ingestion/parse.py`), avoiding unnecessary compute and OCR artifacts.
+- **Bookmark-tree section hierarchy:** Section structure is built directly from the PDF outline tree (`src/ingestion/outline.py`) and exposed via a `document_outline` tool for structural questions.
+- **Post-ingest hybrid index build:** Vector and full-text hybrid indexes are constructed after bulk ingestion completes so retrieval hits the indexes efficiently.
+- **Programmatic citation and image gates:** Every turn verifies verbatim quotes against retrieved chunks and strips ungrounded figure attachments before rendering (`src/agent/verification.py`).
+- **Measured worker budgets and dead-worker recovery:** Ingestion concurrency is sized from measurement rather than guesswork, and crashed workers transition jobs out of `running` state instead of hanging indefinitely.
+- **Run-scoped tool state and history hygiene:** Per-turn tool state prevents cross-turn leakage, and replayed conversation history is shaped so the agent continues searching instead of relying on stale turns.
+
 ## Quick start
 
 ```bash
